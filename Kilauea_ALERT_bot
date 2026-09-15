@@ -5,7 +5,7 @@ import pandas as pd
 from datetime import datetime, timezone
 
 # Pulls securely from GitHub Secrets
-DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK")
+DISCORD_WEBHOOK_URL = os.environ.get("KILAUEA_WEBHOOK")
 
 WINDOW_SIZE = 30           # 30 samples = 7.5 hours rolling window
 Z0_BASELINE = 0.047063     # Quiet baseline (µrad/sample)
@@ -13,7 +13,7 @@ ALERT_THRESHOLD_Z0 = 0.2353  # 5.0x Z0 early warning line (µrad)
 
 def send_discord_alert(webhook_url, message):
     if not webhook_url:
-        print("[!] DISCORD_WEBHOOK secret not found.")
+        print("[!] KILAUEA_WEBHOOK secret not found.")
         return False
     payload = {"content": message}
     try:
