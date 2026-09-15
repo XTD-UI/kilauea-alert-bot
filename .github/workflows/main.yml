@@ -21,6 +21,6 @@ jobs:
 
       - name: Run script
         env:
-          DISCORD_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
+          KILAUEA_WEBHOOK: ${{ secrets.DISCORD_WEBHOOK }}
         run: |
           python kilauea_discord_alert_colab.py
