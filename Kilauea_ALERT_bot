@@ -84,5 +84,5 @@ jobs:
 
       - name: Run Kilauea Alert Script
         env:
-          DISCORD_WEBHOOK: ${{DISCORD_WEBHOOK_URL}}
+          DISCORD_WEBHOOK_URL: ${{DISCORD_WEBHOOK_URL}}
         run: python kilauea_alert.py
