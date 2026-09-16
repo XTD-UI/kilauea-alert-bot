@@ -1,1 +1,1 @@
-# kilauea-alert-bot
+# kilauea_ALERT_bot
