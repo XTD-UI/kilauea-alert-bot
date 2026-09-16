@@ -5,7 +5,7 @@ import pandas as pd
 from datetime import datetime, timezone
 
 # Pulls securely from GitHub Secrets
-KILAUEA_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
+DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
 WINDOW_SIZE = 30           # 30 samples = 7.5 hours rolling window
 Z0_BASELINE = 0.047063     # Quiet baseline (µrad/sample)
