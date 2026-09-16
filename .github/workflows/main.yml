@@ -1,10 +1,12 @@
+name: Kilauea 3-Hour Discord Bot
+
 on:
   schedule:
     - cron: '0 */3 * * *'
   workflow_dispatch:
 
 jobs:
-  run-bot:
+  run-alert:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -13,14 +15,14 @@ jobs:
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.10'
 
       - name: Install dependencies
         run: |
-          pip install requests
+          python -m pip install --upgrade pip
+          pip install requests numpy pandas
 
-      - name: Run script
+      - name: Run Kilauea Alert Script
         env:
-          KILAUEA_WEBHOOK: ${{secrets.DISCORD_WEBHOOK_URL}}
-        run: |
-          python kilauea_discord_alert_colab.py
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+        run: python kilauea_discord_alert_colab.py
