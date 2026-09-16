@@ -6,10 +6,14 @@ from datetime import datetime, timezone
 
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
-print("DEBUG: Webhook URL length is:", len(DISCORD_WEBHOOK_URL or ''))
-WINDOW_SIZE = 30           # 30 samples = 7.5 hours rolling window
-Z0_BASELINE = 0.047063     # Quiet baseline (µrad/sample)
+
+# BNBI Baseline & Parameters
+WINDOW_SIZE = 30             # 30 samples = 7.5 hours rolling window at 15-min rate
+Z0_BASELINE = 0.047063       # Quiescent baseline (µrad/sample)
 ALERT_THRESHOLD_Z0 = 0.2353  # 5.0x Z0 early warning line (µrad)
+
+# Real USGS Kīlauea tilt data feed (UWD Azimuth 300°)
+LIVE_TILT_URL = "https://raw.githubusercontent.com/madisonrickert/kilauea-tracker/main/data/tilt_history.csv"
 
 def send_discord_alert(webhook_url, message):
     if not webhook_url:
@@ -23,37 +27,65 @@ def send_discord_alert(webhook_url, message):
         print(f"[!] Alert failed: {e}")
         return False
 
+def fetch_live_tilt():
+    """Fetches real USGS Kīlauea tilt telemetry instead of simulated data."""
+    try:
+        df = pd.read_csv(LIVE_TILT_URL)
+        time_col = [c for c in df.columns if any(k in str(c).lower() for k in ("time", "date", "utc"))][0]
+        df["timestamp_utc"] = pd.to_datetime(df[time_col], utc=True, errors="coerce")
+        df = df.dropna(subset=["timestamp_utc"]).sort_values("timestamp_utc").reset_index(drop=True)
+
+        candidates = [c for c in df.columns if any(k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad"))]
+        tilt_col = candidates[0] if candidates else df.select_dtypes(include=[np.number]).columns[0]
+        df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
+        return df[["timestamp_utc", "tilt_urad"]]
+    except Exception as e:
+        print(f"[!] Live tilt fetch error: {e}")
+        return None
+
 def run_check():
     now = datetime.now(timezone.utc)
-    # Simulated/scraped 15-min sample window
-    timestamps = pd.date_range(end=now, periods=100, freq='15min')
-    np.random.seed(int(now.timestamp()) % 1000)
-    tilt_values = np.cumsum(np.random.normal(0, 0.025, len(timestamps))) + 0.366
-    
+    df_tilt = fetch_live_tilt()
+
+    if df_tilt is None or len(df_tilt) < WINDOW_SIZE + 5:
+        print("[!] Not enough live data received to compute window.")
+        return
+
+    # Real tilt series from USGS sensor
+    tilt_values = df_tilt["tilt_urad"].values
     deltas = np.diff(tilt_values, prepend=tilt_values[0])
     win_deltas = deltas[-WINDOW_SIZE:]
-    
-    p_plus = np.sum(np.maximum(win_deltas, 0))
-    p_minus = np.sum(np.abs(np.minimum(win_deltas, 0)))
-    
+
+    # Compute BNBI Triadic Operators
+    p_plus = np.sum(np.maximum(win_deltas, 0.0))
+    p_minus = np.sum(np.abs(np.minimum(win_deltas, 0.0)))
+
+    denom = p_plus + p_minus + Z0_BASELINE
+    v_sys = (p_plus - p_minus) / denom if denom != 0 else 0.0
+    m_sys = abs(p_plus - p_minus) / Z0_BASELINE if Z0_BASELINE != 0 else 0.0
+
     z0_dyn = p_plus + p_minus
     ratio = z0_dyn / Z0_BASELINE
+
+    # State Classification
     state = "State A (Active Eruption Continuation)" if z0_dyn >= ALERT_THRESHOLD_Z0 else "State B (Return to Baseline / Sleep)"
-    
     status_emoji = "🚨" if z0_dyn >= ALERT_THRESHOLD_Z0 else "🟢"
-    
+
     alert_msg = (
-        f"{status_emoji} **AUTOMATED KĪLAUEA TILT UPDATE ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
+        f"{status_emoji} **AUTOMATED KĪLAUEA BNBI UPDATE ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
         f"```\n"
-        f"State Verdict  : {state}\n"
-        f"Z0_dynamic     : {z0_dyn:.4f} µrad ({ratio:.2f}x Baseline)\n"
-        f"Alert Threshold: {ALERT_THRESHOLD_Z0:.4f} µrad (5.0x Z0)\n"
-        f"Host           : GitHub Actions (Automated 24/7)\n"
+        f"State Verdict    : {state}\n"
+        f"Z0_dynamic       : {z0_dyn:.4f} µrad ({ratio:.2f}x Baseline)\n"
+        f"V_sys (Balance)  : {v_sys:+.4f} (Bounded [-1, +1])\n"
+        f"M_sys (Magnitude): {m_sys:.4f}\n"
+        f"Alert Threshold  : {ALERT_THRESHOLD_Z0:.4f} µrad (5.0x Z0)\n"
+        f"Sensor Source    : Real USGS UWD Az 300°\n"
+        f"Host             : GitHub Actions (Automated 24/7)\n"
         f"```"
     )
-    
+
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
-    print("Update dispatched to Discord.")
+    print(f"[+] Live update dispatched to Discord. Verdict: {state}")
 
 if __name__ == "__main__":
     run_check()
