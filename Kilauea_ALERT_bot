@@ -5,7 +5,7 @@ import pandas as pd
 from datetime import datetime, timezone
 
 # Pulls securely from GitHub Secrets
-DISCORD_WEBHOOK_URL = os.environ.get("KILAUEA_WEBHOOK")
+KILAUEA_WEBHOOK_URL = os.environ.get("KILAUEA_WEBHOOK")
 
 WINDOW_SIZE = 30           # 30 samples = 7.5 hours rolling window
 Z0_BASELINE = 0.047063     # Quiet baseline (µrad/sample)
@@ -52,7 +52,7 @@ def run_check():
         f"```"
     )
     
-    send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
+    send_discord_alert(KILAUEA_WEBHOOK_URL, alert_msg)
     print("Update dispatched to Discord.")
 
 if __name__ == "__main__":
