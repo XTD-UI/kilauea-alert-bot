@@ -4,6 +4,9 @@ import numpy as np
 import pandas as pd
 from datetime import datetime, timezone
 
+# Import the InSAR-Tilt Integrator module
+from insar_bnbi_helper import InSARTiltIntegrator
+
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
@@ -27,36 +30,46 @@ def send_discord_alert(webhook_url, message):
         print(f"[!] Alert failed: {e}")
         return False
 
-def fetch_live_tilt():
-    """Fetches real USGS Kīlauea tilt telemetry instead of simulated data."""
-    try:
-        df = pd.read_csv(LIVE_TILT_URL)
-        time_col = [c for c in df.columns if any(k in str(c).lower() for k in ("time", "date", "utc"))][0]
-        df["timestamp_utc"] = pd.to_datetime(df[time_col], utc=True, errors="coerce")
-        df = df.dropna(subset=["timestamp_utc"]).sort_values("timestamp_utc").reset_index(drop=True)
-
-        candidates = [c for c in df.columns if any(k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad"))]
-        tilt_col = candidates[0] if candidates else df.select_dtypes(include=[np.number]).columns[0]
-        df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
-        return df[["timestamp_utc", "tilt_urad"]]
-    except Exception as e:
-        print(f"[!] Live tilt fetch error: {e}")
-        return None
-
 def run_check():
     now = datetime.now(timezone.utc)
-    df_tilt = fetch_live_tilt()
+    integrator = InSARTiltIntegrator(incidence_angle_deg=35.0)
+
+    # 1. Ingest real-time USGS ground tilt
+    try:
+        df_tilt = integrator.load_tilt_telemetry(LIVE_TILT_URL)
+    except Exception as e:
+        print(f"[!] Could not fetch live tilt: {e}")
+        return
 
     if df_tilt is None or len(df_tilt) < WINDOW_SIZE + 5:
         print("[!] Not enough live data received to compute window.")
         return
 
-    # Real tilt series from USGS sensor
+    # 2. Check for local InSAR files (if present in repo)
+    insar_status = "Standby (Awaiting next 6-12d orbital pass)"
+    insar_metrics_text = ""
+    
+    asc_path = "insar_asc.csv"
+    desc_path = "insar_desc.csv"
+
+    if os.path.exists(asc_path) and os.path.exists(desc_path):
+        try:
+            df_insar = integrator.parse_insar_pairs(asc_path, desc_path)
+            aligned_df = integrator.align_insar_with_tilt(df_tilt, df_insar)
+            aligned_df, _ = integrator.compute_dual_domain_bnbi(aligned_df, tilt_window=WINDOW_SIZE)
+            
+            if "vertical_disp_mm" in aligned_df.columns:
+                last_vert = aligned_df["vertical_disp_mm"].dropna().iloc[-1]
+                insar_status = f"Active Dual-Pair Synchronized"
+                insar_metrics_text = f"\nInSAR Vert Disp : {last_vert:+.2f} mm (Decomposed U)"
+        except Exception as e:
+            print(f"[!] InSAR integration notice: {e}")
+
+    # 3. Compute continuous tilt BNBI Triadic Operators
     tilt_values = df_tilt["tilt_urad"].values
     deltas = np.diff(tilt_values, prepend=tilt_values[0])
     win_deltas = deltas[-WINDOW_SIZE:]
 
-    # Compute BNBI Triadic Operators
     p_plus = np.sum(np.maximum(win_deltas, 0.0))
     p_minus = np.sum(np.abs(np.minimum(win_deltas, 0.0)))
 
@@ -72,20 +85,21 @@ def run_check():
     status_emoji = "🚨" if z0_dyn >= ALERT_THRESHOLD_Z0 else "🟢"
 
     alert_msg = (
-        f"{status_emoji} **AUTOMATED KĪLAUEA BNBI UPDATE ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
+        f"{status_emoji} **AUTOMATED KĪLAUEA BNBI + INSAR MONITOR ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
         f"```\n"
         f"State Verdict    : {state}\n"
         f"Z0_dynamic       : {z0_dyn:.4f} µrad ({ratio:.2f}x Baseline)\n"
         f"V_sys (Balance)  : {v_sys:+.4f} (Bounded [-1, +1])\n"
         f"M_sys (Magnitude): {m_sys:.4f}\n"
         f"Alert Threshold  : {ALERT_THRESHOLD_Z0:.4f} µrad (5.0x Z0)\n"
+        f"InSAR Pairing    : {insar_status}{insar_metrics_text}\n"
         f"Sensor Source    : Real USGS UWD Az 300°\n"
         f"Host             : GitHub Actions (Automated 24/7)\n"
         f"```"
     )
 
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
-    print(f"[+] Live update dispatched to Discord. Verdict: {state}")
+    print(f"[+] Update dispatched to Discord. Verdict: {state}")
 
 if __name__ == "__main__":
     run_check()
