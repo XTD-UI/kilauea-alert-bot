@@ -37,6 +37,7 @@ def run_check():
     # 1. Ingest real-time USGS ground tilt
     try:
         df_tilt = integrator.load_tilt_telemetry(LIVE_TILT_URL)
+        latest_sensor_time = df_tilt["timestamp_utc"].iloc[-1].strftime('%Y-%m-%d %H:%M UTC')
     except Exception as e:
         print(f"[!] Could not fetch live tilt: {e}")
         return
