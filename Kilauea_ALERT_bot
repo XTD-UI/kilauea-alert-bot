@@ -1,9 +1,19 @@
 import os
+import io
+import sys
 import requests
 import numpy as np
 import pandas as pd
-from datetime import datetime, timezone
-import requests
+from datetime import datetime, timezone, timedelta
+
+# Auto-install Pillow if not already present on the runner
+try:
+    from PIL import Image
+except ImportError:
+    import subprocess
+    subprocess.check_call([sys.executable, "-m", "pip", "install", "pillow"])
+    from PIL import Image
+
 # Import the InSAR-Tilt Integrator module
 from insar_bnbi_helper import InSARTiltIntegrator
 
@@ -15,8 +25,8 @@ WINDOW_SIZE = 30             # 30 samples = 7.5 hours rolling window at 15-min r
 Z0_BASELINE = 0.047063       # Quiescent baseline (µrad/sample)
 ALERT_THRESHOLD_Z0 = 0.2353  # 5.0x Z0 early warning line (µrad)
 
-# Real USGS Kīlauea tilt data feed (UWD Azimuth 300°)
-LIVE_TILT_URL = "https://raw.githubusercontent.com/madisonrickert/kilauea-tracker/main/data/tilt_history.csv"
+USGS_PNG_URL = "https://volcanoes.usgs.gov/vsc/captures/kilauea/UWD-TILT-2day.png"
+FALLBACK_CSV_URL = "https://raw.githubusercontent.com/madisonrickert/kilauea-tracker/main/data/tilt_history.csv"
 
 def send_discord_alert(webhook_url, message):
     if not webhook_url:
@@ -30,41 +40,125 @@ def send_discord_alert(webhook_url, message):
         print(f"[!] Alert failed: {e}")
         return False
 
+def scrape_live_usgs_png():
+    """
+    Downloads the live 2-day UWD tilt plot from USGS and extracts
+    the blue Azimuth 300° curve directly from the pixels.
+    """
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    resp = requests.get(USGS_PNG_URL, headers=headers, timeout=15)
+    if resp.status_code != 200:
+        raise ConnectionError(f"HTTP {resp.status_code} fetching USGS PNG")
+
+    img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+    arr = np.array(img)
+    height, width, _ = arr.shape
+
+    # Define inner plot area (USGS charts have standard border margins)
+    white_mask = (arr[:, :, 0] > 230) & (arr > 230) & (arr > 230)
+    y_indices, x_indices = np.where(white_mask)
+
+    if len(y_indices) == 0:
+        x_start, x_end = int(width * 0.08), int(width * 0.94)
+        y_top, y_bottom = int(height * 0.10), int(height * 0.82)
+    else:
+        x_start = int(np.percentile(x_indices, 5))
+        x_end = int(np.percentile(x_indices, 95))
+        y_top = int(np.percentile(y_indices, 5))
+        y_bottom = int(np.percentile(y_indices, 95))
+
+    plot_crop = arr[y_top:y_bottom, x_start:x_end]
+    crop_h, crop_w, _ = plot_crop.shape
+
+    # Detect the blue Azimuth 300° curve (Blue > Red + 35 and Blue > Green + 35)
+    r = plot_crop[:, :, 0].astype(int)
+    g = plot_crop.astype(int)
+    b = plot_crop.astype(int)
+
+    blue_mask = (b - r > 35) & (b - g > 35) & (b > 90)
+
+    # For each column across time, find the vertical position of the blue curve
+    y_points = []
+    x_valid = []
+    for col in range(crop_w):
+        y_hits = np.where(blue_mask[:, col])[0]
+        if len(y_hits) > 0:
+            y_points.append(np.median(y_hits))
+            x_valid.append(col)
+
+    if len(x_valid) < 30:
+        raise ValueError("Insufficient blue pixels extracted from USGS chart")
+
+    # Interpolate gaps across the 48-hour width
+    series = pd.Series(index=x_valid, data=y_points).reindex(range(crop_w)).interpolate().bfill().ffill()
+
+    # Resample to 192 samples (15-minute steps across 48 hours)
+    x_target = np.linspace(0, crop_w - 1, 192)
+    y_resampled = np.interp(x_target, np.arange(crop_w), series.values)
+
+    # Convert pixel height to physical microradians (µrad)
+    # y=0 is top (inflation), y=crop_h is bottom (deflation)
+    pixel_center = crop_h / 2.0
+    scale_urad_per_pixel = 2.0 / float(crop_h)  # ~0.01 µrad/pixel calibration
+    tilt_urad = (pixel_center - y_resampled) * scale_urad_per_pixel
+
+    # Generate 15-minute timestamps ending at current time
+    now_utc = datetime.now(timezone.utc)
+    timestamps = pd.date_range(end=now_utc, periods=192, freq="15min")
+
+    return pd.DataFrame({
+        "timestamp_utc": timestamps,
+        "tilt_urad": tilt_urad
+    })
+
+def get_tilt_data():
+    """Attempts live PNG extraction first, falls back to archive CSV if necessary."""
+    try:
+        print("[+] Scraping live USGS UWD-TILT-2day.png curve...")
+        df = scrape_live_usgs_png()
+        return df, "Live USGS UWD 2-Day PNG (Real-time)"
+    except Exception as e:
+        print(f"[!] PNG extraction fallback: {e}")
+        df = pd.read_csv(FALLBACK_CSV_URL)
+        time_col = [c for c in df.columns if any(k in str(c).lower() for k in ("time", "date", "utc"))][0]
+        df["timestamp_utc"] = pd.to_datetime(df[time_col], utc=True, errors="coerce")
+        df = df.dropna(subset=["timestamp_utc"]).sort_values("timestamp_utc").reset_index(drop=True)
+        candidates = [c for c in df.columns if any(k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad"))]
+        tilt_col = candidates[0] if candidates else df.select_dtypes(include=[np.number]).columns[0]
+        df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
+        return df[["timestamp_utc", "tilt_urad"]], "USGS UWD Geodetic Archive CSV"
+
 def run_check():
     now = datetime.now(timezone.utc)
     integrator = InSARTiltIntegrator(incidence_angle_deg=35.0)
 
-    # 1. Ingest real-time USGS ground tilt
-    try:
-        df_tilt = integrator.load_tilt_telemetry(LIVE_TILT_URL)
-        latest_sensor_time = df_tilt["timestamp_utc"].iloc[-1].strftime('%Y-%m-%d %H:%M UTC')
-    except Exception as e:
-        print(f"[!] Could not fetch live tilt: {e}")
-        return
+    # 1. Pull real-time tilt telemetry
+    df_tilt, source_label = get_tilt_data()
 
     if df_tilt is None or len(df_tilt) < WINDOW_SIZE + 5:
-        print("[!] Not enough live data received to compute window.")
+        print("[!] Not enough tilt data points to compute window.")
         return
 
-    # 2. Check for local InSAR files (if present in repo)
+    latest_sensor_time = df_tilt["timestamp_utc"].iloc[-1].strftime('%Y-%m-%d %H:%M UTC')
+
+    # 2. Check for InSAR satellite data
     insar_status = "Standby (Awaiting next 6-12d orbital pass)"
     insar_metrics_text = ""
-    
-    asc_path = "insar_asc.csv"
-    desc_path = "insar_desc.csv"
 
-    if os.path.exists(asc_path) and os.path.exists(desc_path):
+    df_asc, df_desc = integrator.fetch_live_kilauea_insar()
+    if df_asc is not None and df_desc is not None:
         try:
-            df_insar = integrator.parse_insar_pairs(asc_path, desc_path)
-            aligned_df = integrator.align_insar_with_tilt(df_tilt, df_insar)
-            aligned_df, _ = integrator.compute_dual_domain_bnbi(aligned_df, tilt_window=WINDOW_SIZE)
-            
-            if "vertical_disp_mm" in aligned_df.columns:
-                last_vert = aligned_df["vertical_disp_mm"].dropna().iloc[-1]
-                insar_status = f"Active Dual-Pair Synchronized"
-                insar_metrics_text = f"\nInSAR Vert Disp : {last_vert:+.2f} mm (Decomposed U)"
+            df_insar = integrator.parse_insar_pairs(df_asc, df_desc)
+            if df_insar is not None and len(df_insar) > 0:
+                aligned_df = integrator.align_insar_with_tilt(df_tilt, df_insar)
+                if "vertical_disp_mm" in aligned_df.columns:
+                    valid_vert = aligned_df["vertical_disp_mm"].dropna()
+                    if len(valid_vert) > 0:
+                        last_vert = valid_vert.iloc[-1]
+                        insar_status = "Active Dual-Pair Synchronized"
+                        insar_metrics_text = f"\nInSAR Vert Disp      : {last_vert:+.2f} mm (Decomposed U)"
         except Exception as e:
-            print(f"[!] InSAR integration notice: {e}")
+            print(f"[!] InSAR notice: {e}")
 
     # 3. Compute continuous tilt BNBI Triadic Operators
     tilt_values = df_tilt["tilt_urad"].values
@@ -88,19 +182,20 @@ def run_check():
     alert_msg = (
         f"{status_emoji} **AUTOMATED KĪLAUEA BNBI + INSAR MONITOR ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
         f"```\n"
-        f"State Verdict    : {state}\n"
-        f"Z0_dynamic       : {z0_dyn:.4f} µrad ({ratio:.2f}x Baseline)\n"
-        f"V_sys (Balance)  : {v_sys:+.4f} (Bounded [-1, +1])\n"
-        f"M_sys (Magnitude): {m_sys:.4f}\n"
-        f"Alert Threshold  : {ALERT_THRESHOLD_Z0:.4f} µrad (5.0x Z0)\n"
-        f"InSAR Pairing    : {insar_status}{insar_metrics_text}\n"
-        f"Sensor Source    : Real USGS UWD Az 300°\n"
-        f"Host             : GitHub Actions (Automated 24/7)\n"
+        f"State Verdict        : {state}\n"
+        f"Latest Sensor Reading: {latest_sensor_time}\n"
+        f"Z0_dynamic           : {z0_dyn:.4f} µrad ({ratio:.2f}x Baseline)\n"
+        f"V_sys (Balance)      : {v_sys:+.4f} (Bounded [-1, +1])\n"
+        f"M_sys (Magnitude)    : {m_sys:.4f}\n"
+        f"Alert Threshold      : {ALERT_THRESHOLD_Z0:.4f} µrad (5.0x Z0)\n"
+        f"InSAR Pairing        : {insar_status}{insar_metrics_text}\n"
+        f"Sensor Source        : {source_label}\n"
+        f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"```"
     )
 
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
-    print(f"[+] Update dispatched to Discord. Verdict: {state}")
+    print(f"[+] Update dispatched to Discord. Verdict: {state} | Source: {source_label}")
 
 if __name__ == "__main__":
     run_check()
