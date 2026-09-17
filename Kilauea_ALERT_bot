@@ -55,7 +55,7 @@ def scrape_live_usgs_png():
     height, width, _ = arr.shape
 
     # Define inner plot area (USGS charts have standard border margins)
-    white_mask = (arr[:, :, 0] > 230) & (arr > 230) & (arr > 230)
+    white_mask = (arr[:, :, 0] > 230) & (arr[:, :, 1] > 230) & (arr[:, :, 2] > 230)
     y_indices, x_indices = np.where(white_mask)
 
     if len(y_indices) == 0:
@@ -72,9 +72,8 @@ def scrape_live_usgs_png():
 
     # Detect the blue Azimuth 300° curve (Blue > Red + 35 and Blue > Green + 35)
     r = plot_crop[:, :, 0].astype(int)
-    g = plot_crop.astype(int)
-    b = plot_crop.astype(int)
-
+    g = plot_crop[:, :, 1].astype(int)
+    r = plot_crop[:, :, 3].astype(int)
     blue_mask = (b - r > 35) & (b - g > 35) & (b > 90)
 
     # For each column across time, find the vertical position of the blue curve
