@@ -2,6 +2,8 @@ from datetime import datetime, timezone
 import io
 import os
 import sys
+import subprocess
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import requests
@@ -390,6 +392,68 @@ def run_check():
       f" {len(station_metrics)}/3"
   )
 
+ # Generate and upload the video to YouTube
+  generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_sensor_time)
+def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time):
+    # Only upload on active/dynamic states to protect daily YouTube API quota
+    if not any(k in state for k in ["State I-1", "State I-0", "State D-1", "State A"]):
+        print("[*] Baseline state detected. Skipping YouTube upload to conserve quota.")
+        return
+
+    try:
+        import matplotlib.pyplot as plt
+        import matplotlib.dates as mdates
+
+        # 1. Render Dashboard Image
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), gridspec_kw={'height_ratios': [1, 2.2]}, facecolor='#12151c')
+        
+        # Header / Metrics Panel
+        ax1.set_facecolor('#1a1f2c')
+        ax1.axis('off')
+        header_text = f"KĪLAUEA GEODETIC & SEISMIC MONITOR (UTC: {latest_time})\n"
+        verdict_text = f"VERDICT: {state}\n"
+        metrics_text = f"Balance (V): {v_net:+.4f}   |   Momentum (M): {m_net:.4f}   |   Tremor: {peak_ratio:.1f}x Baseline\nDynamics: {spatial_summary}"
+        
+        ax1.text(0.02, 0.75, header_text, color='#64b5f6', fontsize=13, weight='bold')
+        ax1.text(0.02, 0.45, verdict_text, color='#ff5252' if "I-1" in state else '#ffb74d', fontsize=14, weight='bold')
+        ax1.text(0.02, 0.12, metrics_text, color='#eceff1', fontsize=11)
+
+        # 2. Tilt Curve Plot
+        ax2.set_facecolor('#1a1f2c')
+        ax2.plot(primary_df["timestamp_utc"], primary_df["tilt_urad"], color='#00e676', lw=2.5, label='UWD Tilt (µrad)')
+        ax2.set_title("Uēkahuna (UWD) Northwest Summit Rim - 48-Hour Tilt Trajectory", color='#cfd8dc', fontsize=11, pad=8)
+        ax2.tick_params(colors='#90a4ae')
+        ax2.grid(True, linestyle='--', alpha=0.3, color='#455a64')
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
+        for spine in ax2.spines.values():
+            spine.set_color('#37474f')
+        ax2.set_ylabel("Ground Tilt (µrad)", color='#cfd8dc')
+
+        # Disclaimer banner across bottom
+        fig.text(0.5, 0.01, "EXPERIMENTAL COMPUTATIONAL MODEL (BNBI) — NOT OFFICIAL HAZARD DATA. SOURCE: USGS HVO", 
+                 ha='center', fontsize=8, color='#90a4ae', weight='bold')
+
+        plt.tight_layout()
+        img_path = "dashboard_frame.png"
+        video_path = "kilauea_alert.mp4"
+        plt.savefig(img_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
+        plt.close()
+
+        # 2. Convert Image to 15-second MP4 Video using pre-installed ffmpeg
+        cmd = [
+            "ffmpeg", "-y", "-loop", "1", "-i", img_path,
+            "-c:v", "libx264", "-t", "15", "-pix_fmt", "yuv420p",
+            "-vf", "scale=1920:1080", video_path
+        ]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        print("[+] Alert video successfully rendered.")
+
+        # 3. Trigger YouTube Upload
+        from upload_youtube import upload_alert_video
+        upload_alert_video(video_path, state, v_net, m_net, peak_ratio, latest_time)
+
+    except Exception as e:
+        print(f"[!] Video generation/upload failed: {e}")
 
 if __name__ == "__main__":
   run_check()
