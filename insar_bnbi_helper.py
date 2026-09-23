@@ -1,5 +1,6 @@
 import os
 import sys
+import io
 import numpy as np
 import pandas as pd
 from datetime import datetime, timezone
@@ -40,7 +41,7 @@ class InSARTiltIntegrator:
         df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
         return df[["timestamp_utc", "tilt_urad"]]
 
-def fetch_live_kilauea_insar(self):
+    def fetch_live_kilauea_insar(self):
         """
         Queries pre-processed Sentinel-1 Kīlauea InSAR displacement time series
         for Ascending (Track 124A) and Descending (Track 087D) frames.
@@ -62,7 +63,6 @@ def fetch_live_kilauea_insar(self):
             r_desc = requests.get(desc_url, headers=headers, timeout=10)
 
             if r_asc.status_code == 200 and r_desc.status_code == 200:
-                import io
                 df_asc = pd.read_csv(io.StringIO(r_asc.text))
                 df_desc = pd.read_csv(io.StringIO(r_desc.text))
                 return df_asc, df_desc
@@ -72,7 +72,6 @@ def fetch_live_kilauea_insar(self):
         except Exception as e:
             print(f"[!] Remote InSAR check notice: {e}")
             return None, None
-   
 
     def parse_insar_pairs(self, asc_data, desc_data):
         """
@@ -104,8 +103,6 @@ def fetch_live_kilauea_insar(self):
             return None
 
         # Decompose into Vertical (U) and Horizontal East-West (E)
-        # U ≈ (LOS_asc + LOS_desc) / (2 * cos(theta))
-        # E ≈ (LOS_asc - LOS_desc) / (2 * sin(theta))
         cos_inc = np.cos(self.inc_angle_rad)
         sin_inc = np.sin(self.inc_angle_rad)
 
