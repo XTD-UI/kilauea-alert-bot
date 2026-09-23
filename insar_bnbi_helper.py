@@ -40,7 +40,7 @@ class InSARTiltIntegrator:
         df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
         return df[["timestamp_utc", "tilt_urad"]]
 
-    def fetch_live_kilauea_insar(self):
+def fetch_live_kilauea_insar(self):
         """
         Queries pre-processed Sentinel-1 Kīlauea InSAR displacement time series
         for Ascending (Track 124A) and Descending (Track 087D) frames.
@@ -57,12 +57,14 @@ class InSARTiltIntegrator:
 
         try:
             print("[+] Checking remote Sentinel-1 InSAR displacement archive...")
-            r_asc = requests.get(asc_url, timeout=10)
-            r_desc = requests.get(desc_url, timeout=10)
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+            r_asc = requests.get(asc_url, headers=headers, timeout=10)
+            r_desc = requests.get(desc_url, headers=headers, timeout=10)
 
             if r_asc.status_code == 200 and r_desc.status_code == 200:
-                df_asc = pd.read_csv(asc_url)
-                df_desc = pd.read_csv(desc_url)
+                import io
+                df_asc = pd.read_csv(io.StringIO(r_asc.text))
+                df_desc = pd.read_csv(io.StringIO(r_desc.text))
                 return df_asc, df_desc
             else:
                 print(f"[-] Remote InSAR archive returned status: Asc {r_asc.status_code}, Desc {r_desc.status_code}")
@@ -70,6 +72,7 @@ class InSARTiltIntegrator:
         except Exception as e:
             print(f"[!] Remote InSAR check notice: {e}")
             return None, None
+   
 
     def parse_insar_pairs(self, asc_data, desc_data):
         """
