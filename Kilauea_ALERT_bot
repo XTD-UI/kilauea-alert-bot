@@ -25,22 +25,22 @@ from PIL import Image
 
 # Import InSAR Integrator module
 try:
-  from insar_bnbi_helper import InSARTiltIntegrator
+    from insar_bnbi_helper import InSARTiltIntegrator
 except ImportError:
 
-  class InSARTiltIntegrator:
+    class InSARTiltIntegrator:
 
-    def __init__(self, *args, **kwargs):
-      pass
+        def __init__(self, *args, **kwargs):
+            pass
 
-    def fetch_live_kilauea_insar(self):
-      return None, None
+        def fetch_live_kilauea_insar(self):
+            return None, None
 
-    def parse_insar_pairs(self, *args):
-      return None
+        def parse_insar_pairs(self, *args):
+            return None
 
-    def align_insar_with_tilt(self, df_tilt, *args):
-      return df_tilt
+        def align_insar_with_tilt(self, df_tilt, *args):
+            return df_tilt
 
 
 # Pulls securely from GitHub Secrets
@@ -49,9 +49,8 @@ DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 # BNBI Geodetic Network Parameters
 WINDOW_SIZE = 30  # 30 samples = 7.5 hours rolling window at 15-min rate
 ALERT_THRESHOLD_Z0 = 0.2353  # 5.0x Z0 early warning line (µrad)
-PRECURSOR_TARGET_RATIO = (
-    2547.0  # Milestone empirical amplification ratio benchmark
-)
+ACUTE_THRESHOLD_Z0 = 2.3530  # 50.0x Z0 extreme precursor boundary
+PRECURSOR_TARGET_RATIO = 2547.0  # Milestone empirical amplification ratio benchmark
 
 STATION_CONFIG = {
     "UWD": {
@@ -84,325 +83,358 @@ FALLBACK_CSV_URL = "https://raw.githubusercontent.com/madisonrickert/kilauea-tra
 
 
 def send_discord_alert(webhook_url, message):
-  if not webhook_url:
-    print("[!] DISCORD_WEBHOOK_URL secret not set. Skipping Discord dispatch.")
-    print(message)
-    return False
-  payload = {"content": message}
-  try:
-    res = requests.post(webhook_url, json=payload, timeout=10)
-    return res.status_code in [200, 204]
-  except Exception as e:
-    print(f"[!] Alert dispatch error: {e}")
-    return False
+    if not webhook_url:
+        print("[!] DISCORD_WEBHOOK_URL secret not set. Skipping Discord dispatch.")
+        print(message)
+        return False
+    payload = {"content": message}
+    try:
+        res = requests.post(webhook_url, json=payload, timeout=10)
+        return res.status_code in [200, 204]
+    except Exception as e:
+        print(f"[!] Alert dispatch error: {e}")
+        return False
 
 
 def scrape_single_usgs_png(png_url, station_code):
-  headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
-  resp = requests.get(png_url, headers=headers, timeout=15)
-  if resp.status_code != 200:
-    raise ConnectionError(f"HTTP {resp.status_code} fetching {png_url}")
+    headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    resp = requests.get(png_url, headers=headers, timeout=15)
+    if resp.status_code != 200:
+        raise ConnectionError(f"HTTP {resp.status_code} fetching {png_url}")
 
-  img = Image.open(io.BytesIO(resp.content)).convert("RGB")
-  arr = np.array(img)
-  height, width, _ = arr.shape
+    img = Image.open(io.BytesIO(resp.content)).convert("RGB")
+    arr = np.array(img)
+    height, width, _ = arr.shape
 
-  # Define inner plot area (white canvas detection)
-  white_mask = (
-      (arr[:, :, 0] > 230) & (arr[:, :, 1] > 230) & (arr[:, :, 2] > 230)
-  )
-  y_indices, x_indices = np.where(white_mask)
+    # Define inner plot area (white canvas detection)
+    white_mask = (
+        (arr[:, :, 0] > 230) & (arr > 230) & (arr > 230)
+    )
+    y_indices, x_indices = np.where(white_mask)
 
-  if len(y_indices) == 0:
-    x_start, x_end = int(width * 0.08), int(width * 0.94)
-    y_top, y_bottom = int(height * 0.10), int(height * 0.82)
-  else:
-    x_start = int(np.percentile(x_indices, 5))
-    x_end = int(np.percentile(x_indices, 95))
-    y_top = int(np.percentile(y_indices, 5))
-    y_bottom = int(np.percentile(y_indices, 95))
+    if len(y_indices) == 0:
+        x_start, x_end = int(width * 0.08), int(width * 0.94)
+        y_top, y_bottom = int(height * 0.10), int(height * 0.82)
+    else:
+        x_start = int(np.percentile(x_indices, 5))
+        x_end = int(np.percentile(x_indices, 95))
+        y_top = int(np.percentile(y_indices, 5))
+        y_bottom = int(np.percentile(y_indices, 95))
 
-  plot_crop = arr[y_top:y_bottom, x_start:x_end]
-  crop_h, crop_w, _ = plot_crop.shape
+    plot_crop = arr[y_top:y_bottom, x_start:x_end]
+    crop_h, crop_w, _ = plot_crop.shape
 
-  r = plot_crop[:, :, 0].astype(int)
-  g = plot_crop[:, :, 1].astype(int)
-  b = plot_crop[:, :, 2].astype(int)
+    r = plot_crop[:, :, 0].astype(int)
+    g = plot_crop.astype(int)
+    b = plot_crop.astype(int)
 
-  # 1. Try Blue curve (standard primary rotated component)
-  blue_mask = (b - r > 35) & (b - g > 35) & (b > 90)
-  y_points, x_valid = [], []
-  for col in range(crop_w):
-    y_hits = np.where(blue_mask[:, col])[0]
-    if len(y_hits) > 0:
-      y_points.append(np.median(y_hits))
-      x_valid.append(col)
-
-  # 2. Fallback to Green curve if blue is sparse
-  if len(x_valid) < 25:
-    green_mask = (g - r > 35) & (g - b > 35) & (g > 90)
+    # 1. Try Blue curve (standard primary rotated component)
+    blue_mask = (b - r > 35) & (b - g > 35) & (b > 90)
     y_points, x_valid = [], []
     for col in range(crop_w):
-      y_hits = np.where(green_mask[:, col])[0]
-      if len(y_hits) > 0:
-        y_points.append(np.median(y_hits))
-        x_valid.append(col)
+        y_hits = np.where(blue_mask[:, col])[0]
+        if len(y_hits) > 0:
+            y_points.append(np.median(y_hits))
+            x_valid.append(col)
 
-  if len(x_valid) < 25:
-    raise ValueError(
-        f"Insufficient sensor curve pixels extracted from {station_code}"
+    # 2. Fallback to Green curve if blue is sparse
+    if len(x_valid) < 25:
+        green_mask = (g - r > 35) & (g - b > 35) & (g > 90)
+        y_points, x_valid = [], []
+        for col in range(crop_w):
+            y_hits = np.where(green_mask[:, col])[0]
+            if len(y_hits) > 0:
+                y_points.append(np.median(y_hits))
+                x_valid.append(col)
+
+    if len(x_valid) < 25:
+        raise ValueError(
+            f"Insufficient sensor curve pixels extracted from {station_code}"
+        )
+
+    # Interpolate gaps across the 48-hour width
+    series = (
+        pd.Series(index=x_valid, data=y_points)
+        .reindex(range(crop_w))
+        .interpolate()
+        .bfill()
+        .ffill()
     )
 
-  # Interpolate gaps across the 48-hour width
-  series = (
-      pd.Series(index=x_valid, data=y_points)
-      .reindex(range(crop_w))
-      .interpolate()
-      .bfill()
-      .ffill()
-  )
+    # Resample to 192 samples (15-minute steps across 48 hours)
+    x_target = np.linspace(0, crop_w - 1, 192)
+    y_resampled = np.interp(x_target, np.arange(crop_w), series.values)
 
-  # Resample to 192 samples (15-minute steps across 48 hours)
-  x_target = np.linspace(0, crop_w - 1, 192)
-  y_resampled = np.interp(x_target, np.arange(crop_w), series.values)
+    # Physical microradian scaling
+    pixel_center = crop_h / 2.0
+    scale_urad_per_pixel = 2.0 / float(crop_h)
+    tilt_urad = (pixel_center - y_resampled) * scale_urad_per_pixel
 
-  # Physical microradian scaling
-  pixel_center = crop_h / 2.0
-  scale_urad_per_pixel = 2.0 / float(crop_h)
-  tilt_urad = (pixel_center - y_resampled) * scale_urad_per_pixel
+    now_utc = datetime.now(timezone.utc)
+    timestamps = pd.date_range(end=now_utc, periods=192, freq="15min")
 
-  now_utc = datetime.now(timezone.utc)
-  timestamps = pd.date_range(end=now_utc, periods=192, freq="15min")
-
-  return pd.DataFrame({"timestamp_utc": timestamps, "tilt_urad": tilt_urad})
+    return pd.DataFrame({"timestamp_utc": timestamps, "tilt_urad": tilt_urad})
 
 
 def fetch_station_telemetry(code, config):
-  try:
-    print(f"[+] Scraping live {config['label']}...")
-    df = scrape_single_usgs_png(config["url"], code)
-    return df, "USGS Real-time PNG"
-  except Exception as e:
-    print(f"[!] Station {code} PNG notice: {e}")
-    if code == "UWD":
-      # Primary summit fallback to CSV
-      try:
-        print("[+] Falling back to UWD Geodetic Archive CSV...")
-        df = pd.read_csv(FALLBACK_CSV_URL)
-        time_col = [
-            c
-            for c in df.columns
-            if any(k in str(c).lower() for k in ("time", "date", "utc"))
-        ][0]
-        df["timestamp_utc"] = pd.to_datetime(
-            df[time_col], utc=True, errors="coerce"
-        )
-        df = (
-            df.dropna(subset=["timestamp_utc"])
-            .sort_values("timestamp_utc")
-            .reset_index(drop=True)
-        )
-        candidates = [
-            c
-            for c in df.columns
-            if any(
-                k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad")
-            )
-        ]
-        tilt_col = (
-            candidates[0]
-            if candidates
-            else df.select_dtypes(include=[np.number]).columns[0]
-        )
-        df["tilt_urad"] = (
-            pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
-        )
-        return df[["timestamp_utc", "tilt_urad"]], "USGS UWD Archive CSV"
-      except Exception as ex:
-        print(f"[!] CSV fallback failed for UWD: {ex}")
-    return None, "Offline / Unreachable"
+    try:
+        print(f"[+] Scraping live {config['label']}...")
+        df = scrape_single_usgs_png(config["url"], code)
+        return df, "USGS Real-time PNG"
+    except Exception as e:
+        print(f"[!] Station {code} PNG notice: {e}")
+        if code == "UWD":
+            # Primary summit fallback to CSV
+            try:
+                print("[+] Falling back to UWD Geodetic Archive CSV...")
+                df = pd.read_csv(FALLBACK_CSV_URL)
+                time_col = [
+                    c
+                    for c in df.columns
+                    if any(k in str(c).lower() for k in ("time", "date", "utc"))
+                ][0]
+                df["timestamp_utc"] = pd.to_datetime(
+                    df[time_col], utc=True, errors="coerce"
+                )
+                df = (
+                    df.dropna(subset=["timestamp_utc"])
+                    .sort_values("timestamp_utc")
+                    .reset_index(drop=True)
+                )
+                candidates = [
+                    c
+                    for c in df.columns
+                    if any(
+                        k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad")
+                    )
+                ]
+                tilt_col = (
+                    candidates[0]
+                    if candidates
+                    else df.select_dtypes(include=[np.number]).columns[0]
+                )
+                df["tilt_urad"] = (
+                    pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
+                )
+                return df[["timestamp_utc", "tilt_urad"]], "USGS UWD Archive CSV"
+            except Exception as ex:
+                print(f"[!] CSV fallback failed for UWD: {ex}")
+        return None, "Offline / Unreachable"
 
 
 def run_check():
-  now = datetime.now(timezone.utc)
-  integrator = InSARTiltIntegrator(incidence_angle_deg=35.0)
+    now = datetime.now(timezone.utc)
+    integrator = InSARTiltIntegrator(incidence_angle_deg=35.0)
 
-  # 1. Gather Telemetry across the Tri-Station Network
-  station_metrics = {}
-  primary_df = None
+    # 1. Gather Telemetry across the Tri-Station Network
+    station_metrics = {}
+    primary_df = None
 
-  for code, config in STATION_CONFIG.items():
-    df_station, src_label = fetch_station_telemetry(code, config)
-    if df_station is None or len(df_station) < WINDOW_SIZE + 5:
-      continue
+    for code, config in STATION_CONFIG.items():
+        df_station, src_label = fetch_station_telemetry(code, config)
+        if df_station is None or len(df_station) < WINDOW_SIZE + 10:
+            continue
 
-    if code == "UWD":
-      primary_df = df_station
+        if code == "UWD":
+            primary_df = df_station
 
-    tilt_vals = df_station["tilt_urad"].values
-    deltas = np.diff(tilt_vals, prepend=tilt_vals[0])
-    win_deltas = deltas[-WINDOW_SIZE:]
+        tilt_vals = df_station["tilt_urad"].values
+        deltas = np.diff(tilt_vals, prepend=tilt_vals[0])
+        
+        # Current active window
+        win_deltas = deltas[-WINDOW_SIZE:]
+        p_plus = np.sum(np.maximum(win_deltas, 0.0))
+        p_minus = np.sum(np.abs(np.minimum(win_deltas, 0.0)))
+        z0 = config["z0_baseline"]
+        denom = p_plus + p_minus + z0
 
-    p_plus = np.sum(np.maximum(win_deltas, 0.0))
-    p_minus = np.sum(np.abs(np.minimum(win_deltas, 0.0)))
-    z0 = config["z0_baseline"]
-    denom = p_plus + p_minus + z0
+        v_sys = (p_plus - p_minus) / denom if denom != 0 else 0.0
+        m_sys = abs(p_plus - p_minus) / z0 if z0 != 0 else 0.0
+        z0_dyn = p_plus + p_minus
+        ratio = z0_dyn / z0
 
-    v_sys = (p_plus - p_minus) / denom if denom != 0 else 0.0
-    m_sys = abs(p_plus - p_minus) / z0 if z0 != 0 else 0.0
-    z0_dyn = p_plus + p_minus
-    ratio = z0_dyn / z0
+        # Prior 1-hour window (4 samples back) to compute phase trajectory (V_dot)
+        win_deltas_prev = deltas[-WINDOW_SIZE - 4 : -4]
+        p_plus_prev = np.sum(np.maximum(win_deltas_prev, 0.0))
+        p_minus_prev = np.sum(np.abs(np.minimum(win_deltas_prev, 0.0)))
+        denom_prev = p_plus_prev + p_minus_prev + z0
+        v_prev = (p_plus_prev - p_minus_prev) / denom_prev if denom_prev != 0 else 0.0
+        v_dot = v_sys - v_prev
 
-    station_metrics[code] = {
-        "label": config["label"],
-        "p_plus": p_plus,
-        "p_minus": p_minus,
-        "z0": z0,
-        "z0_dyn": z0_dyn,
-        "v_sys": v_sys,
-        "m_sys": m_sys,
-        "ratio": ratio,
-        "is_summit": config["is_summit"],
-        "src": src_label,
-    }
+        station_metrics[code] = {
+            "label": config["label"],
+            "p_plus": p_plus,
+            "p_minus": p_minus,
+            "z0": z0,
+            "z0_dyn": z0_dyn,
+            "v_sys": v_sys,
+            "m_sys": m_sys,
+            "v_dot": v_dot,
+            "ratio": ratio,
+            "is_summit": config["is_summit"],
+            "src": src_label,
+        }
 
-  if not station_metrics or "UWD" not in station_metrics:
-    print("[!] Insufficient network data: Primary station UWD not available.")
-    return
+    if not station_metrics or "UWD" not in station_metrics:
+        print("[!] Insufficient network data: Primary station UWD not available.")
+        return
 
-  latest_sensor_time = primary_df["timestamp_utc"].iloc[-1].strftime(
-      "%Y-%m-%d %H:%M UTC"
-  )
-
-  # 2. Check for InSAR satellite data
-  insar_status = "Standby (Awaiting next 6-12d orbital pass)"
-  insar_metrics_text = ""
-  try:
-    df_asc, df_desc = integrator.fetch_live_kilauea_insar()
-    if df_asc is not None and df_desc is not None:
-      df_insar = integrator.parse_insar_pairs(df_asc, df_desc)
-      if df_insar is not None and len(df_insar) > 0:
-        aligned_df = integrator.align_insar_with_tilt(primary_df, df_insar)
-        if "vertical_disp_mm" in aligned_df.columns:
-          valid_vert = aligned_df["vertical_disp_mm"].dropna()
-          if len(valid_vert) > 0:
-            last_vert = valid_vert.iloc[-1]
-            insar_status = "Active Dual-Pair Synchronized"
-            insar_metrics_text = (
-                f"\nInSAR Vert Disp      : {last_vert:+.2f} mm (Decomposed U)"
-            )
-  except Exception as e:
-    print(f"[!] InSAR check notice: {e}")
-
-  # 3. Spatial Triad Aggregation & Network Operators
-  tot_p_plus = sum(m["p_plus"] for m in station_metrics.values())
-  tot_p_minus = sum(m["p_minus"] for m in station_metrics.values())
-  tot_z0 = sum(m["z0"] for m in station_metrics.values())
-  net_denom = tot_p_plus + tot_p_minus + tot_z0
-
-  v_net = (tot_p_plus - tot_p_minus) / net_denom if net_denom != 0 else 0.0
-  m_net = abs(tot_p_plus - tot_p_minus) / tot_z0 if tot_z0 != 0 else 0.0
-  peak_ratio = max(m["ratio"] for m in station_metrics.values())
-
-  # Spatial Migration Gradient (Summit vs East Rift Zone)
-  summit_v_list = [
-      m["v_sys"] for m in station_metrics.values() if m["is_summit"]
-  ]
-  rift_v_list = [
-      m["v_sys"] for m in station_metrics.values() if not m["is_summit"]
-  ]
-
-  summit_v = np.mean(summit_v_list) if summit_v_list else 0.0
-  rift_v = np.mean(rift_v_list) if rift_v_list else 0.0
-  delta_migration = rift_v - summit_v
-
-  if delta_migration > 0.18 and summit_v < 0:
-    spatial_summary = "Summit Deflation -> East Rift Zone Magma Transfer"
-  elif summit_v > 0.12 and rift_v <= 0.02:
-    spatial_summary = "Summit-Confined Pressurization Pulse"
-  elif summit_v > 0.12 and rift_v > 0.08:
-    spatial_summary = "Edifice-Wide Deep Magmatic Recharge"
-  elif summit_v < -0.08 and rift_v < -0.08:
-    spatial_summary = "Edifice-Wide Chamber Drainage / Evacuation"
-  else:
-    spatial_summary = "Conduit Equilibrium / Isotropic Circulation"
-
-  # 4. Multi-State Classification Engine
-  uwd_v = station_metrics["UWD"]["v_sys"]
-  uwd_m = station_metrics["UWD"]["m_sys"]
-  uwd_z0 = station_metrics["UWD"]["z0_dyn"]
-
-  if (v_net >= 0.20 and m_net >= 3.0) or (uwd_v >= 0.22 and uwd_m >= 3.5):
-    state = "State I-1 (High-Velocity Inflation Surge)"
-    status_emoji = "🚨"
-    cycle_phase = "Active pressurization pulse (Magma Injection)"
-    outlook = (
-        "Peak expansion underway; expect post-surge relaxation within 3–6h"
+    latest_sensor_time = primary_df["timestamp_utc"].iloc[-1].strftime(
+        "%Y-%m-%d %H:%M UTC"
     )
-  elif (v_net >= 0.12 and m_net >= 1.8) or (uwd_v >= 0.18 and uwd_m >= 2.2):
-    state = "State I-0 (Active Inflationary Ramp / Pressurization Watch)"
-    status_emoji = "⚠️"
-    cycle_phase = "Directional magma injection outpacing vent output"
-    outlook = "Ascending pressure ramp; monitoring for peak surge boundary"
-  elif (v_net <= -0.10 and m_net >= 2.5) or (uwd_v <= -0.12 and uwd_m >= 2.5):
-    state = "State D-1 (Active Drainage / Deflation Pulse)"
-    status_emoji = "⚠️"
-    cycle_phase = "Active volume drop / rapid degassing"
-    outlook = (
-        "Chamber depressurization; counter-recharge pulse expected in ~10–12h"
+
+    # 2. Check for InSAR satellite data
+    insar_status = "Standby (Awaiting next 6-12d orbital pass)"
+    insar_metrics_text = ""
+    try:
+        df_asc, df_desc = integrator.fetch_live_kilauea_insar()
+        if df_asc is not None and df_desc is not None:
+            df_insar = integrator.parse_insar_pairs(df_asc, df_desc)
+            if df_insar is not None and len(df_insar) > 0:
+                aligned_df = integrator.align_insar_with_tilt(primary_df, df_insar)
+                if "vertical_disp_mm" in aligned_df.columns:
+                    valid_vert = aligned_df["vertical_disp_mm"].dropna()
+                    if len(valid_vert) > 0:
+                        last_vert = valid_vert.iloc[-1]
+                        insar_status = "Active Dual-Pair Synchronized"
+                        insar_metrics_text = (
+                            f"\nInSAR Vert Disp      : {last_vert:+.2f} mm (Decomposed U)"
+                        )
+    except Exception as e:
+        print(f"[!] InSAR check notice: {e}")
+
+    # 3. Spatial Triad Aggregation & Network Operators
+    tot_p_plus = sum(m["p_plus"] for m in station_metrics.values())
+    tot_p_minus = sum(m["p_minus"] for m in station_metrics.values())
+    tot_z0 = sum(m["z0"] for m in station_metrics.values())
+    net_denom = tot_p_plus + tot_p_minus + tot_z0
+
+    v_net = (tot_p_plus - tot_p_minus) / net_denom if net_denom != 0 else 0.0
+    m_net = abs(tot_p_plus - tot_p_minus) / tot_z0 if tot_z0 != 0 else 0.0
+    peak_ratio = max(m["ratio"] for m in station_metrics.values())
+    v_dot_net = np.mean([m["v_dot"] for m in station_metrics.values()])
+
+    # Spatial Migration Gradient (Summit vs East Rift Zone)
+    summit_v_list = [
+        m["v_sys"] for m in station_metrics.values() if m["is_summit"]
+    ]
+    rift_v_list = [
+        m["v_sys"] for m in station_metrics.values() if not m["is_summit"]
+    ]
+
+    summit_v = np.mean(summit_v_list) if summit_v_list else 0.0
+    rift_v = np.mean(rift_v_list) if rift_v_list else 0.0
+    delta_migration = rift_v - summit_v
+
+    if delta_migration > 0.18 and summit_v < 0:
+        spatial_summary = "Summit Deflation -> East Rift Zone Magma Transfer"
+    elif summit_v > 0.12 and rift_v <= 0.02:
+        spatial_summary = "Summit-Confined Pressurization Pulse"
+    elif summit_v > 0.12 and rift_v > 0.08:
+        spatial_summary = "Edifice-Wide Deep Magmatic Recharge"
+    elif summit_v < -0.08 and rift_v < -0.08:
+        spatial_summary = "Edifice-Wide Chamber Drainage / Evacuation"
+    else:
+        spatial_summary = "Conduit Equilibrium / Isotropic Circulation"
+
+    # -------------------------------------------------------------------------
+    # 4. Multi-State Classification Engine (Triadic-First Predictive Logic)
+    # -------------------------------------------------------------------------
+    uwd_v = station_metrics["UWD"]["v_sys"]
+    uwd_m = station_metrics["UWD"]["m_sys"]
+    uwd_ratio = station_metrics["UWD"]["ratio"]
+
+    # RULE 1: ACUTE PRECURSOR SPIKE (Extreme kinetic amplification under confinement)
+    if peak_ratio >= 50.0 and abs(v_net) < 0.20:
+        state = "State P-0 (ACUTE Precursor Spike - Rupture Imminent)"
+        status_emoji = "⚡"
+        cycle_phase = f"Severe internal micro-fracture tremor spike ({peak_ratio:.1f}x Z0 floor)"
+        outlook = "Extreme kinetic energy bottleneck under confinement; imminent unipolar conduit rupture"
+
+    # RULE 2: PRECURSOR BOTTLENECK WATCH (Early Warning - 2,547 Metric Equivalent)
+    elif peak_ratio >= 5.0 and abs(v_net) < 0.18:
+        state = "State P-1 (Precursor Bottleneck - Surge Imminent)"
+        status_emoji = "🧲"
+        cycle_phase = f"Dynamic noise expansion ({peak_ratio:.1f}x Z0) with confined balance (V={v_net:+.3f})"
+        outlook = "Kinetic energy actively boiling internally; high probability of directional release within 3–6h"
+
+    # RULE 3: HIGH-VELOCITY INFLATION SURGE (Active conduit breakout)
+    elif (v_net >= 0.20 and m_net >= 3.0) or (uwd_v >= 0.22 and uwd_m >= 3.5):
+        state = "State I-1 (High-Velocity Inflation Surge)"
+        status_emoji = "🚨"
+        cycle_phase = f"Active pressurization pulse (Magma Injection, V_dot={v_dot_net:+.3f})"
+        outlook = "Peak expansion underway; expect post-surge relaxation within 3–6h"
+
+    # RULE 4: INFLATIONARY RAMP (Ascending recharge)
+    elif (v_net >= 0.12 and m_net >= 1.8) or (uwd_v >= 0.18 and uwd_m >= 2.2):
+        state = "State I-0 (Active Inflationary Ramp / Pressurization Watch)"
+        status_emoji = "⚠️"
+        cycle_phase = "Directional magma injection outpacing vent output"
+        outlook = "Ascending pressure ramp; monitoring for peak surge boundary"
+
+    # RULE 5: ACTIVE DRAINAGE / DEFLATION PULSE
+    elif (v_net <= -0.10 and m_net >= 2.5) or (uwd_v <= -0.12 and uwd_m >= 2.5):
+        state = "State D-1 (Active Drainage / Deflation Pulse)"
+        status_emoji = "⚠️"
+        cycle_phase = "Active volume drop / rapid degassing"
+        outlook = "Chamber depressurization; counter-recharge pulse expected in ~10–12h"
+
+    # RULE 6: ACTIVE ERUPTION CONTINUATION (Sustained isotropic flow)
+    elif peak_ratio >= 5.0:
+        state = "State A (Active Eruption Continuation)"
+        status_emoji = "🚨"
+        cycle_phase = f"Continuous isotropic tremor ({peak_ratio:.1f}x Z0 floor, Conduit Flow)"
+        outlook = "Sustained conduit equilibrium; directional flow already established"
+
+    # RULE 7: QUIESCENT BASELINE / STANDBY
+    else:
+        state = "State B (Return to Baseline / Standby)"
+        status_emoji = "🟢"
+        cycle_phase = f"Sub-threshold baseline recovery ({peak_ratio:.2f}x Z0)"
+        outlook = "No acute unipolar deformation active; system quiescent"
+
+    # 5. Format and Dispatch Multi-Station Discord Card
+    breakdown_lines = []
+    for code, m in station_metrics.items():
+        breakdown_lines.append(
+            f"{m['label']:<21}: V: {m['v_sys']:+.4f} (V_dot: {m['v_dot']:+.4f}) | M: {m['m_sys']:4.2f} | R_Z0: {m['ratio']:5.1f}x"
+        )
+    breakdown_str = "\n".join(breakdown_lines)
+
+    alert_msg = (
+        f"{status_emoji} **AUTOMATED KĪLAUEA TRI-STATION BNBI + INSAR MONITOR"
+        f" ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
+        f"```text\n"
+        f"State Verdict        : {state}\n"
+        f"Latest Sensor Reading: {latest_sensor_time}\n"
+        f"Network Balance (V)  : {v_net:+.4f} (Bounded [-1, +1]) | Phase Vel (V_dot): {v_dot_net:+.4f}\n"
+        f"Network Momentum (M) : {m_net:.4f}\n"
+        f"Peak Amplification   : {peak_ratio:.1f}x Baseline (Benchmark: {PRECURSOR_TARGET_RATIO:.0f}x, Alert: 5.0x)\n"
+        f"Spatial Dynamics     : {spatial_summary}\n"
+        f"Cycle Phase          : {cycle_phase}\n"
+        f"Predictive Outlook   : {outlook}\n"
+        f"--- STATION TELEMETRY BREAKDOWN ---\n"
+        f"{breakdown_str}\n"
+        f"InSAR Pairing        : {insar_status}{insar_metrics_text}\n"
+        f"Active Nodes         : {len(station_metrics)}/3 Ground Stations Synchronized\n"
+        f"Host                 : GitHub Actions (Automated 24/7)\n"
+        f"```"
     )
-  elif uwd_z0 >= ALERT_THRESHOLD_Z0:
-    state = "State A (Active Eruption Continuation)"
-    status_emoji = "🚨"
-    cycle_phase = "Continuous isotropic tremor (Conduit Flow)"
-    outlook = "Sustained conduit equilibrium; no directional breakout detected"
-  else:
-    state = "State B (Return to Baseline / Standby)"
-    status_emoji = "🟢"
-    cycle_phase = "Sub-threshold baseline recovery"
-    outlook = "No acute unipolar deformation active"
 
-  # 5. Format and Dispatch Multi-Station Discord Card
-  breakdown_lines = []
-  for code, m in station_metrics.items():
-    breakdown_lines.append(
-        f"{m['label']:<21}: V: {m['v_sys']:+.4f} | M: {m['m_sys']:4.2f} | Z0:"
-        f" {m['z0_dyn']:.4f} µrad ({m['ratio']:4.1f}x)"
+    send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
+    print(
+        f"[+] Update dispatched to Discord. Verdict: {state} | Nodes:"
+        f" {len(station_metrics)}/3"
     )
-  breakdown_str = "\n".join(breakdown_lines)
 
-  alert_msg = (
-      f"{status_emoji} **AUTOMATED KĪLAUEA TRI-STATION BNBI + INSAR MONITOR"
-      f" ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
-      f"```text\n"
-      f"State Verdict        : {state}\n"
-      f"Latest Sensor Reading: {latest_sensor_time}\n"
-      f"Network Balance (V)  : {v_net:+.4f} (Bounded [-1, +1])\n"
-      f"Network Momentum (M) : {m_net:.4f}\n"
-      f"Tremor Amplification : {peak_ratio:.1f}x Baseline (Alert Threshold: 5.0x)\n"
-      f"Spatial Dynamics     : {spatial_summary}\n"
-      f"Cycle Phase          : {cycle_phase}\n"
-      f"Predictive Outlook   : {outlook}\n"
-      f"--- STATION TELEMETRY BREAKDOWN ---\n"
-      f"{breakdown_str}\n"
-      f"InSAR Pairing        : {insar_status}{insar_metrics_text}\n"
-      f"Active Nodes         : {len(station_metrics)}/3 Ground Stations"
-      " Synchronized\n"
-      f"Host                 : GitHub Actions (Automated 24/7)\n"
-      f"```"
-  )
+    # Generate and upload the video to YouTube (includes Precursor alerts)
+    generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_sensor_time)
 
-  send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
-  print(
-      f"[+] Update dispatched to Discord. Verdict: {state} | Nodes:"
-      f" {len(station_metrics)}/3"
-  )
 
- # Generate and upload the video to YouTube
-  generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_sensor_time)
 def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time):
-    # Only upload on active/dynamic states to protect daily YouTube API quota
-    if not any(k in state for k in ["State I-1", "State I-0", "State D-1", "State A"]):
+    # Triggers on both macro surges AND precursor spike alerts
+    active_triggers = ["State I-1", "State I-0", "State D-1", "State A", "State P-1", "State P-0"]
+    if not any(k in state for k in active_triggers):
         print("[*] Baseline state detected. Skipping YouTube upload to conserve quota.")
         return
 
@@ -411,7 +443,7 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         import matplotlib.dates as mdates
 
         # 1. Render Dashboard Image
-        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), gridspec_kw={'height_ratios': [1, 2.2]}, facecolor='#12151c')
+        fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 7), gridspec_kw={'height_ratios':}, facecolor='#12151c')
         
         # Header / Metrics Panel
         ax1.set_facecolor('#1a1f2c')
@@ -420,8 +452,18 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         verdict_text = f"VERDICT: {state}\n"
         metrics_text = f"Balance (V): {v_net:+.4f}   |   Momentum (M): {m_net:.4f}   |   Tremor: {peak_ratio:.1f}x Baseline\nDynamics: {spatial_summary}"
         
+        # Accent colors by alert severity
+        if "P-0" in state:
+            v_color = '#e040fb'  # Magenta / Fuchsia for Acute Precursor
+        elif "P-1" in state:
+            v_color = '#ffd700'  # Gold / Yellow for Precursor Warning
+        elif "I-1" in state:
+            v_color = '#ff5252'  # Red for Surge
+        else:
+            v_color = '#ffb74d'  # Orange for elevated/continuation
+
         ax1.text(0.02, 0.75, header_text, color='#64b5f6', fontsize=13, weight='bold')
-        ax1.text(0.02, 0.45, verdict_text, color='#ff5252' if "I-1" in state else '#ffb74d', fontsize=14, weight='bold')
+        ax1.text(0.02, 0.45, verdict_text, color=v_color, fontsize=14, weight='bold')
         ax1.text(0.02, 0.12, metrics_text, color='#eceff1', fontsize=11)
 
         # 2. Tilt Curve Plot
@@ -445,7 +487,7 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         plt.savefig(img_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
         plt.close()
 
-        # 2. Convert Image to 15-second MP4 Video using pre-installed ffmpeg
+        # Convert Image to 15-second MP4 Video using pre-installed ffmpeg
         cmd = [
             "ffmpeg", "-y", "-loop", "1", "-i", img_path,
             "-c:v", "libx264", "-t", "15", "-pix_fmt", "yuv420p",
@@ -454,12 +496,13 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("[+] Alert video successfully rendered.")
 
-        # 3. Trigger YouTube Upload
+        # Trigger YouTube Upload
         from upload_youtube import upload_alert_video
         upload_alert_video(video_path, state, v_net, m_net, peak_ratio, latest_time)
 
     except Exception as e:
         print(f"[!] Video generation/upload failed: {e}")
 
+
 if __name__ == "__main__":
-  run_check()
+    run_check()
