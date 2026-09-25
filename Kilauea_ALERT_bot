@@ -448,8 +448,7 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
             1,
             figsize=(12, 7),
             gridspec_kw={"height_ratios":},
-            facecolor="#12151c",
-        )
+            facecolor="#12151c",)
         
         # Header / Metrics Panel
         ax1.set_facecolor('#1a1f2c')
