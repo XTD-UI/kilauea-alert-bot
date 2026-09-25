@@ -108,7 +108,7 @@ def scrape_single_usgs_png(png_url, station_code):
 
     # Define inner plot area (white canvas detection)
     white_mask = (
-        (arr[:, :, 0] > 230) & (arr > 230) & (arr > 230)
+        (arr[:, :, 0] > 230) & (arr > 230) & (arr[:, :, 2] > 230)
     )
     y_indices, x_indices = np.where(white_mask)
 
@@ -126,7 +126,7 @@ def scrape_single_usgs_png(png_url, station_code):
 
     r = plot_crop[:, :, 0].astype(int)
     g = plot_crop.astype(int)
-    b = plot_crop.astype(int)
+    b = plot_crop[:, :, 2].astype(int)
 
     # 1. Try Blue curve (standard primary rotated component)
     blue_mask = (b - r > 35) & (b - g > 35) & (b > 90)
@@ -444,11 +444,12 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
 
         # 1. Render Dashboard Image
         fig, (ax1, ax2) = plt.subplots(
-    2,
-    1,
-    figsize=(12, 7),
-    gridspec_kw={"height_ratios": [1, 3]},
-    facecolor="#12151c",ccn cndjhjc    )
+            2,
+            1,
+            figsize=(12, 7),
+            gridspec_kw={"height_ratios":},
+            facecolor="#12151c",
+        )
         
         # Header / Metrics Panel
         ax1.set_facecolor('#1a1f2c')
