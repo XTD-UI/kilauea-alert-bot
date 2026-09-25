@@ -27,21 +27,15 @@ from PIL import Image
 try:
     from insar_bnbi_helper import InSARTiltIntegrator
 except ImportError:
-
     class InSARTiltIntegrator:
-
         def __init__(self, *args, **kwargs):
             pass
-
         def fetch_live_kilauea_insar(self):
             return None, None
-
         def parse_insar_pairs(self, *args):
             return None
-
         def align_insar_with_tilt(self, df_tilt, *args):
             return df_tilt
-
 
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -55,25 +49,19 @@ PRECURSOR_TARGET_RATIO = 2547.0  # Milestone empirical amplification ratio bench
 STATION_CONFIG = {
     "UWD": {
         "label": "UWD (NW Summit Rim)",
-        "url": (
-            "https://volcanoes.usgs.gov/vsc/captures/kilauea/UWD-TILT-2day.png"
-        ),
+        "url": "https://volcanoes.usgs.gov/vsc/captures/kilauea/UWD-TILT-2day.png",
         "z0_baseline": 0.047063,
         "is_summit": True,
     },
     "SDH": {
         "label": "SDH (SW Caldera Rim)",
-        "url": (
-            "https://volcanoes.usgs.gov/vsc/captures/kilauea/SDH-TILT-2day.png"
-        ),
+        "url": "https://volcanoes.usgs.gov/vsc/captures/kilauea/SDH-TILT-2day.png",
         "z0_baseline": 0.045210,
         "is_summit": True,
     },
     "POC": {
         "label": "POC (East Rift Zone)",
-        "url": (
-            "https://volcanoes.usgs.gov/vsc/captures/kilauea/POC-TILT-2day.png"
-        ),
+        "url": "https://volcanoes.usgs.gov/vsc/captures/kilauea/POC-TILT-2day.png",
         "z0_baseline": 0.038940,
         "is_summit": False,
     },
@@ -108,7 +96,9 @@ def scrape_single_usgs_png(png_url, station_code):
 
     # Define inner plot area (white canvas detection)
     white_mask = (
-        (arr[:, :, 0] > 230) & (arr > 230) & (arr[:, :, 2] > 230)
+        (arr[:, :, 0] > 230) &
+        (arr[:, :, 1] > 230) &
+        (arr[:, :, 2] > 230)
     )
     y_indices, x_indices = np.where(white_mask)
 
@@ -125,7 +115,7 @@ def scrape_single_usgs_png(png_url, station_code):
     crop_h, crop_w, _ = plot_crop.shape
 
     r = plot_crop[:, :, 0].astype(int)
-    g = plot_crop.astype(int)
+    g = plot_crop[:, :, 1].astype(int)          # <-- fixed
     b = plot_crop[:, :, 2].astype(int)
 
     # 1. Try Blue curve (standard primary rotated component)
@@ -148,9 +138,7 @@ def scrape_single_usgs_png(png_url, station_code):
                 x_valid.append(col)
 
     if len(x_valid) < 25:
-        raise ValueError(
-            f"Insufficient sensor curve pixels extracted from {station_code}"
-        )
+        raise ValueError(f"Insufficient sensor curve pixels extracted from {station_code}")
 
     # Interpolate gaps across the 48-hour width
     series = (
@@ -172,7 +160,6 @@ def scrape_single_usgs_png(png_url, station_code):
 
     now_utc = datetime.now(timezone.utc)
     timestamps = pd.date_range(end=now_utc, periods=192, freq="15min")
-
     return pd.DataFrame({"timestamp_utc": timestamps, "tilt_urad": tilt_urad})
 
 
@@ -189,33 +176,25 @@ def fetch_station_telemetry(code, config):
                 print("[+] Falling back to UWD Geodetic Archive CSV...")
                 df = pd.read_csv(FALLBACK_CSV_URL)
                 time_col = [
-                    c
-                    for c in df.columns
+                    c for c in df.columns
                     if any(k in str(c).lower() for k in ("time", "date", "utc"))
                 ][0]
-                df["timestamp_utc"] = pd.to_datetime(
-                    df[time_col], utc=True, errors="coerce"
-                )
+                df["timestamp_utc"] = pd.to_datetime(df[time_col], utc=True, errors="coerce")
                 df = (
                     df.dropna(subset=["timestamp_utc"])
                     .sort_values("timestamp_utc")
                     .reset_index(drop=True)
                 )
                 candidates = [
-                    c
-                    for c in df.columns
-                    if any(
-                        k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad")
-                    )
+                    c for c in df.columns
+                    if any(k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad"))
                 ]
                 tilt_col = (
                     candidates[0]
                     if candidates
                     else df.select_dtypes(include=[np.number]).columns[0]
                 )
-                df["tilt_urad"] = (
-                    pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
-                )
+                df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
                 return df[["timestamp_utc", "tilt_urad"]], "USGS UWD Archive CSV"
             except Exception as ex:
                 print(f"[!] CSV fallback failed for UWD: {ex}")
@@ -234,20 +213,18 @@ def run_check():
         df_station, src_label = fetch_station_telemetry(code, config)
         if df_station is None or len(df_station) < WINDOW_SIZE + 10:
             continue
-
         if code == "UWD":
             primary_df = df_station
 
         tilt_vals = df_station["tilt_urad"].values
         deltas = np.diff(tilt_vals, prepend=tilt_vals[0])
-        
+
         # Current active window
         win_deltas = deltas[-WINDOW_SIZE:]
         p_plus = np.sum(np.maximum(win_deltas, 0.0))
         p_minus = np.sum(np.abs(np.minimum(win_deltas, 0.0)))
         z0 = config["z0_baseline"]
         denom = p_plus + p_minus + z0
-
         v_sys = (p_plus - p_minus) / denom if denom != 0 else 0.0
         m_sys = abs(p_plus - p_minus) / z0 if z0 != 0 else 0.0
         z0_dyn = p_plus + p_minus
@@ -279,9 +256,7 @@ def run_check():
         print("[!] Insufficient network data: Primary station UWD not available.")
         return
 
-    latest_sensor_time = primary_df["timestamp_utc"].iloc[-1].strftime(
-        "%Y-%m-%d %H:%M UTC"
-    )
+    latest_sensor_time = primary_df["timestamp_utc"].iloc[-1].strftime("%Y-%m-%d %H:%M UTC")
 
     # 2. Check for InSAR satellite data
     insar_status = "Standby (Awaiting next 6-12d orbital pass)"
@@ -308,20 +283,14 @@ def run_check():
     tot_p_minus = sum(m["p_minus"] for m in station_metrics.values())
     tot_z0 = sum(m["z0"] for m in station_metrics.values())
     net_denom = tot_p_plus + tot_p_minus + tot_z0
-
     v_net = (tot_p_plus - tot_p_minus) / net_denom if net_denom != 0 else 0.0
     m_net = abs(tot_p_plus - tot_p_minus) / tot_z0 if tot_z0 != 0 else 0.0
     peak_ratio = max(m["ratio"] for m in station_metrics.values())
     v_dot_net = np.mean([m["v_dot"] for m in station_metrics.values()])
 
     # Spatial Migration Gradient (Summit vs East Rift Zone)
-    summit_v_list = [
-        m["v_sys"] for m in station_metrics.values() if m["is_summit"]
-    ]
-    rift_v_list = [
-        m["v_sys"] for m in station_metrics.values() if not m["is_summit"]
-    ]
-
+    summit_v_list = [m["v_sys"] for m in station_metrics.values() if m["is_summit"]]
+    rift_v_list = [m["v_sys"] for m in station_metrics.values() if not m["is_summit"]]
     summit_v = np.mean(summit_v_list) if summit_v_list else 0.0
     rift_v = np.mean(rift_v_list) if rift_v_list else 0.0
     delta_migration = rift_v - summit_v
@@ -344,49 +313,43 @@ def run_check():
     uwd_m = station_metrics["UWD"]["m_sys"]
     uwd_ratio = station_metrics["UWD"]["ratio"]
 
-    # RULE 1: ACUTE PRECURSOR SPIKE (Extreme kinetic amplification under confinement)
+    # RULE 1: ACUTE PRECURSOR SPIKE
     if peak_ratio >= 50.0 and abs(v_net) < 0.20:
         state = "State P-0 (ACUTE Precursor Spike - Rupture Imminent)"
         status_emoji = "⚡"
         cycle_phase = f"Severe internal micro-fracture tremor spike ({peak_ratio:.1f}x Z0 floor)"
         outlook = "Extreme kinetic energy bottleneck under confinement; imminent unipolar conduit rupture"
-
-    # RULE 2: PRECURSOR BOTTLENECK WATCH (Early Warning - 2,547 Metric Equivalent)
+    # RULE 2: PRECURSOR BOTTLENECK WATCH
     elif peak_ratio >= 5.0 and abs(v_net) < 0.18:
         state = "State P-1 (Precursor Bottleneck - Surge Imminent)"
         status_emoji = "🧲"
         cycle_phase = f"Dynamic noise expansion ({peak_ratio:.1f}x Z0) with confined balance (V={v_net:+.3f})"
         outlook = "Kinetic energy actively boiling internally; high probability of directional release within 3–6h"
-
-    # RULE 3: HIGH-VELOCITY INFLATION SURGE (Active conduit breakout)
+    # RULE 3: HIGH-VELOCITY INFLATION SURGE
     elif (v_net >= 0.20 and m_net >= 3.0) or (uwd_v >= 0.22 and uwd_m >= 3.5):
         state = "State I-1 (High-Velocity Inflation Surge)"
         status_emoji = "🚨"
         cycle_phase = f"Active pressurization pulse (Magma Injection, V_dot={v_dot_net:+.3f})"
         outlook = "Peak expansion underway; expect post-surge relaxation within 3–6h"
-
-    # RULE 4: INFLATIONARY RAMP (Ascending recharge)
+    # RULE 4: INFLATIONARY RAMP
     elif (v_net >= 0.12 and m_net >= 1.8) or (uwd_v >= 0.18 and uwd_m >= 2.2):
         state = "State I-0 (Active Inflationary Ramp / Pressurization Watch)"
         status_emoji = "⚠️"
         cycle_phase = "Directional magma injection outpacing vent output"
         outlook = "Ascending pressure ramp; monitoring for peak surge boundary"
-
     # RULE 5: ACTIVE DRAINAGE / DEFLATION PULSE
     elif (v_net <= -0.10 and m_net >= 2.5) or (uwd_v <= -0.12 and uwd_m >= 2.5):
         state = "State D-1 (Active Drainage / Deflation Pulse)"
         status_emoji = "⚠️"
         cycle_phase = "Active volume drop / rapid degassing"
         outlook = "Chamber depressurization; counter-recharge pulse expected in ~10–12h"
-
-    # RULE 6: ACTIVE ERUPTION CONTINUATION (Sustained isotropic flow)
+    # RULE 6: ACTIVE ERUPTION CONTINUATION
     elif peak_ratio >= 5.0:
         state = "State A (Active Eruption Continuation)"
         status_emoji = "🚨"
         cycle_phase = f"Continuous isotropic tremor ({peak_ratio:.1f}x Z0 floor, Conduit Flow)"
         outlook = "Sustained conduit equilibrium; directional flow already established"
-
-    # RULE 7: QUIESCENT BASELINE / STANDBY
+    # RULE 7: QUIESCENT BASELINE
     else:
         state = "State B (Return to Baseline / Standby)"
         status_emoji = "🟢"
@@ -420,12 +383,8 @@ def run_check():
         f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"```"
     )
-
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
-    print(
-        f"[+] Update dispatched to Discord. Verdict: {state} | Nodes:"
-        f" {len(station_metrics)}/3"
-    )
+    print(f"[+] Update dispatched to Discord. Verdict: {state} | Nodes: {len(station_metrics)}/3")
 
     # Generate and upload the video to YouTube (includes Precursor alerts)
     generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_sensor_time)
@@ -444,59 +403,79 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
 
         # 1. Render Dashboard Image
         fig, (ax1, ax2) = plt.subplots(
-            2,
-            1,
+            2, 1,
             figsize=(12, 7),
-            gridspec_kw={"height_ratios":},
-            facecolor="#12151c",)
-        
+            gridspec_kw={"height_ratios": [1, 2]},   # <-- fixed
+            facecolor="#12151c",
+        )
+
         # Header / Metrics Panel
-        ax1.set_facecolor('#1a1f2c')
-        ax1.axis('off')
+        ax1.set_facecolor("#1a1f2c")
+        ax1.axis("off")
         header_text = f"KĪLAUEA GEODETIC & SEISMIC MONITOR (UTC: {latest_time})\n"
         verdict_text = f"VERDICT: {state}\n"
-        metrics_text = f"Balance (V): {v_net:+.4f}   |   Momentum (M): {m_net:.4f}   |   Tremor: {peak_ratio:.1f}x Baseline\nDynamics: {spatial_summary}"
-        
+        metrics_text = (
+            f"Balance (V): {v_net:+.4f}   |   Momentum (M): {m_net:.4f}   |   "
+            f"Tremor: {peak_ratio:.1f}x Baseline\nDynamics: {spatial_summary}"
+        )
+
         # Accent colors by alert severity
         if "P-0" in state:
-            v_color = '#e040fb'  # Magenta / Fuchsia for Acute Precursor
+            v_color = "#e040fb"  # Magenta / Fuchsia for Acute Precursor
         elif "P-1" in state:
-            v_color = '#ffd700'  # Gold / Yellow for Precursor Warning
+            v_color = "#ffd700"  # Gold / Yellow for Precursor Warning
         elif "I-1" in state:
-            v_color = '#ff5252'  # Red for Surge
+            v_color = "#ff5252"  # Red for Surge
         else:
-            v_color = '#ffb74d'  # Orange for elevated/continuation
+            v_color = "#ffb74d"  # Orange for elevated/continuation
 
-        ax1.text(0.02, 0.75, header_text, color='#64b5f6', fontsize=13, weight='bold')
-        ax1.text(0.02, 0.45, verdict_text, color=v_color, fontsize=14, weight='bold')
-        ax1.text(0.02, 0.12, metrics_text, color='#eceff1', fontsize=11)
+        ax1.text(0.02, 0.75, header_text, color="#64b5f6", fontsize=13, weight="bold")
+        ax1.text(0.02, 0.45, verdict_text, color=v_color, fontsize=14, weight="bold")
+        ax1.text(0.02, 0.12, metrics_text, color="#eceff1", fontsize=11)
 
         # 2. Tilt Curve Plot
-        ax2.set_facecolor('#1a1f2c')
-        ax2.plot(primary_df["timestamp_utc"], primary_df["tilt_urad"], color='#00e676', lw=2.5, label='UWD Tilt (µrad)')
-        ax2.set_title("Uēkahuna (UWD) Northwest Summit Rim - 48-Hour Tilt Trajectory", color='#cfd8dc', fontsize=11, pad=8)
-        ax2.tick_params(colors='#90a4ae')
-        ax2.grid(True, linestyle='--', alpha=0.3, color='#455a64')
-        ax2.xaxis.set_major_formatter(mdates.DateFormatter('%m-%d %H:%M'))
+        ax2.set_facecolor("#1a1f2c")
+        ax2.plot(
+            primary_df["timestamp_utc"],
+            primary_df["tilt_urad"],
+            color="#00e676",
+            lw=2.5,
+            label="UWD Tilt (µrad)",
+        )
+        ax2.set_title(
+            "Uēkahuna (UWD) Northwest Summit Rim - 48-Hour Tilt Trajectory",
+            color="#cfd8dc",
+            fontsize=11,
+            pad=8,
+        )
+        ax2.tick_params(colors="#90a4ae")
+        ax2.grid(True, linestyle="--", alpha=0.3, color="#455a64")
+        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
         for spine in ax2.spines.values():
-            spine.set_color('#37474f')
-        ax2.set_ylabel("Ground Tilt (µrad)", color='#cfd8dc')
+            spine.set_color("#37474f")
+        ax2.set_ylabel("Ground Tilt (µrad)", color="#cfd8dc")
 
         # Disclaimer banner across bottom
-        fig.text(0.5, 0.01, "EXPERIMENTAL COMPUTATIONAL MODEL (BNBI) — NOT OFFICIAL HAZARD DATA. SOURCE: USGS HVO", 
-                 ha='center', fontsize=8, color='#90a4ae', weight='bold')
+        fig.text(
+            0.5, 0.01,
+            "EXPERIMENTAL COMPUTATIONAL MODEL (BNBI) — NOT OFFICIAL HAZARD DATA. SOURCE: USGS HVO",
+            ha="center",
+            fontsize=8,
+            color="#90a4ae",
+            weight="bold",
+        )
 
         plt.tight_layout()
         img_path = "dashboard_frame.png"
         video_path = "kilauea_alert.mp4"
-        plt.savefig(img_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches='tight')
+        plt.savefig(img_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches="tight")
         plt.close()
 
         # Convert Image to 15-second MP4 Video using pre-installed ffmpeg
         cmd = [
             "ffmpeg", "-y", "-loop", "1", "-i", img_path,
             "-c:v", "libx264", "-t", "15", "-pix_fmt", "yuv420p",
-            "-vf", "scale=1920:1080", video_path
+            "-vf", "scale=1920:1080", video_path,
         ]
         subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         print("[+] Alert video successfully rendered.")
