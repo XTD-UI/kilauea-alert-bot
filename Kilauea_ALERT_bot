@@ -8,7 +8,7 @@ import pandas as pd
 import requests
 
 # Auto-install missing dependencies on the GitHub Actions runner
-for pkg in ["pillow", "matplotlib", "google-api-python-client", "google-auth-oauthlib"]:
+for pkg in ["pillow", "matplotlib", "google-api-python-client", "google-auth-oauthlib", "obspy"]:
     try:
         if pkg == "pillow":
             import PIL
@@ -18,6 +18,8 @@ for pkg in ["pillow", "matplotlib", "google-api-python-client", "google-auth-oau
             import googleapiclient
         elif pkg == "google-auth-oauthlib":
             import google_auth_oauthlib
+        elif pkg == "obspy":
+            import obspy
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
 
@@ -36,6 +38,16 @@ except ImportError:
             return None
         def align_insar_with_tilt(self, df_tilt, *args):
             return df_tilt
+
+# Optional tri-modality sensors (graceful if absent)
+try:
+    import seismic_bnbi
+except ImportError:
+    seismic_bnbi = None
+try:
+    import thermal_bnbi
+except ImportError:
+    thermal_bnbi = None
 
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -68,6 +80,12 @@ STATION_CONFIG = {
 }
 
 FALLBACK_CSV_URL = "https://raw.githubusercontent.com/madisonrickert/kilauea-tracker/main/data/tilt_history.csv"
+
+# Modality staleness budgets (minutes)
+STALE_TILT_MINUTES = 720      # UWD PNG Last-Modified age
+STALE_SEISMIC_MINUTES = 120   # EarthScope waveform latency
+STALE_THERMAL_MINUTES = 1440  # VIIRS pass cadence
+ELEVATED_RATIO = 2.2          # network-vote elevation floor (universal alert floor)
 
 
 def send_discord_alert(webhook_url, message):
@@ -161,6 +179,20 @@ def scrape_single_usgs_png(png_url, station_code):
     now_utc = datetime.now(timezone.utc)
     timestamps = pd.date_range(end=now_utc, periods=192, freq="15min")
     return pd.DataFrame({"timestamp_utc": timestamps, "tilt_urad": tilt_urad})
+
+
+def png_obs_age_minutes(url):
+    """Age of the source image via HTTP Last-Modified; None if unknown."""
+    try:
+        from email.utils import parsedate_to_datetime
+        r = requests.head(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+        lm = r.headers.get("Last-Modified")
+        if not lm:
+            return None
+        dt = parsedate_to_datetime(lm)
+        return (datetime.now(timezone.utc) - dt).total_seconds() / 60.0
+    except Exception:
+        return None
 
 
 def fetch_station_telemetry(code, config):
@@ -258,7 +290,60 @@ def run_check():
 
     latest_sensor_time = primary_df["timestamp_utc"].iloc[-1].strftime("%Y-%m-%d %H:%M UTC")
 
-    # 2. Check for InSAR satellite data
+    # 2a. Tri-modality sensing: tilt (P-1 path, frozen) + seismic + thermal.
+    # Each modality carries its own independent Z0; the network verdict below
+    # is a vote and never feeds the P-1 state rules in section 4.
+    um = station_metrics["UWD"]
+    tilt_age = png_obs_age_minutes(STATION_CONFIG["UWD"]["url"])
+    modalities = [{
+        "key": "TILT",
+        "label": "UWD tilt (ground deformation)",
+        "v": um["v_sys"], "m": um["m_sys"], "ratio": um["ratio"], "v_dot": um["v_dot"],
+        "stale": tilt_age is not None and tilt_age > STALE_TILT_MINUTES,
+        "obs_age_min": tilt_age, "extra": "",
+    }]
+    if seismic_bnbi is not None:
+        try:
+            sm = seismic_bnbi.evaluate()
+            modalities.append({
+                "key": "SEISMIC", "label": sm.get("label", "seismic"),
+                "v": sm["v_sys"], "m": sm["m_sys"], "ratio": sm["ratio"], "v_dot": sm["v_dot"],
+                "stale": bool(sm.get("stale")), "obs_age_min": sm.get("obs_age_min"),
+                "extra": f" | Z0={sm.get('z0', 0):.0f}",
+            })
+        except Exception as e:
+            print(f"[!] Seismic modality error: {e}")
+    if thermal_bnbi is not None:
+        try:
+            tm = thermal_bnbi.evaluate()
+            modalities.append({
+                "key": "THERMAL", "label": tm.get("label", "thermal"),
+                "v": tm["v_sys"], "m": tm["m_sys"], "ratio": tm["ratio"], "v_dot": tm["v_dot"],
+                "stale": bool(tm.get("stale")), "obs_age_min": tm.get("obs_age_min"),
+                "extra": f" | {tm.get('current_mw', 0):.1f} MW now",
+            })
+        except Exception as e:
+            print(f"[!] Thermal modality error: {e}")
+
+    live_mods = [x for x in modalities if not x["stale"]]
+    elevated = [x["key"] for x in live_mods if x["ratio"] >= ELEVATED_RATIO]
+    stale_keys = [x["key"] for x in modalities if x["stale"]]
+    n_live = len(live_mods)
+    if n_live == 0:
+        consensus = "UNKNOWN — all modalities STALE"
+    elif len(elevated) == 3:
+        consensus = "HIGH — all three modalities elevated"
+    elif len(elevated) == 2:
+        consensus = f"ELEVATED — 2-of-3 vote ({'+'.join(elevated)})"
+    elif len(elevated) == 1:
+        consensus = f"WATCH — single-modality elevation ({elevated[0]})"
+    else:
+        consensus = "QUIET — no modality elevated"
+    if stale_keys:
+        consensus += f" [{', '.join(stale_keys)} STALE, not voting]"
+    print(f"[+] Modality consensus: {consensus} | live {n_live}/3")
+
+    # 2b. Check for InSAR satellite data
     insar_status = "Standby (Awaiting next 6-12d orbital pass)"
     insar_metrics_text = ""
     try:
@@ -356,16 +441,28 @@ def run_check():
         cycle_phase = f"Sub-threshold baseline recovery ({peak_ratio:.2f}x Z0)"
         outlook = "No acute unipolar deformation active; system quiescent"
 
-    # 5. Format and Dispatch Multi-Station Discord Card
+    # 5. Format and Dispatch Multi-Modality Discord Card
+    # (State verdict above is the frozen P-1 tilt path, untouched.)
     breakdown_lines = []
-    for code, m in station_metrics.items():
+    for mod in modalities:
+        age = mod.get("obs_age_min")
+        if mod.get("stale"):
+            age_str = f" | STALE (obs {age:.0f}m old)" if age is not None else " | STALE (no data)"
+        elif age is not None:
+            age_str = f" | obs {age:.0f}m old"
+        else:
+            age_str = ""
         breakdown_lines.append(
-            f"{m['label']:<21}: V: {m['v_sys']:+.4f} (V_dot: {m['v_dot']:+.4f}) | M: {m['m_sys']:4.2f} | R_Z0: {m['ratio']:5.1f}x"
+            f"[{mod['key']:<7}] {mod['label']:<32}: V: {mod['v']:+.3f} | M: {mod['m']:5.2f} | "
+            f"R_Z0: {mod['ratio']:5.1f}x{mod.get('extra','')}{age_str}"
         )
+    breakdown_lines.append("[RETIRED] SDH/POC tilt plots discontinued by USGS (HTTP 404)")
     breakdown_str = "\n".join(breakdown_lines)
+    feed_health = ("all feeds live" if not stale_keys
+                   else "STALE: " + ", ".join(stale_keys) + " (not voting; alerts on stale data suppressed)")
 
     alert_msg = (
-        f"{status_emoji} **AUTOMATED KĪLAUEA TRI-STATION BNBI + INSAR MONITOR"
+        f"{status_emoji} **AUTOMATED KĪLAUEA TRI-MODALITY BNBI + INSAR MONITOR"
         f" ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
         f"```text\n"
         f"State Verdict        : {state}\n"
@@ -376,15 +473,18 @@ def run_check():
         f"Spatial Dynamics     : {spatial_summary}\n"
         f"Cycle Phase          : {cycle_phase}\n"
         f"Predictive Outlook   : {outlook}\n"
-        f"--- STATION TELEMETRY BREAKDOWN ---\n"
+        f"--- MODALITY CONSENSUS (2-of-3 vote, independent Z0 each) ---\n"
+        f"Consensus            : {consensus}\n"
+        f"--- MODALITY TELEMETRY BREAKDOWN ---\n"
         f"{breakdown_str}\n"
         f"InSAR Pairing        : {insar_status}{insar_metrics_text}\n"
-        f"Active Nodes         : {len(station_metrics)}/3 Ground Stations Synchronized\n"
+        f"Feed Health          : {feed_health}\n"
+        f"Active Modalities    : {n_live}/3 (tilt/seismic/thermal)\n"
         f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"```"
     )
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
-    print(f"[+] Update dispatched to Discord. Verdict: {state} | Nodes: {len(station_metrics)}/3")
+    print(f"[+] Update dispatched to Discord. Verdict: {state} | Modalities live: {n_live}/3 | Consensus: {consensus}")
 
     # Generate and upload the video to YouTube (includes Precursor alerts)
     generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_sensor_time)
