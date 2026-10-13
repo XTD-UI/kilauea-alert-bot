@@ -461,6 +461,10 @@ def run_check():
     feed_health = ("all feeds live" if not stale_keys
                    else "STALE: " + ", ".join(stale_keys) + " (not voting; alerts on stale data suppressed)")
 
+    # Video first: the Discord post reports the YouTube upload status below
+    yt_status = generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio,
+                                         spatial_summary, latest_sensor_time)
+
     alert_msg = (
         f"{status_emoji} **AUTOMATED KĪLAUEA TRI-MODALITY BNBI + INSAR MONITOR"
         f" ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
@@ -481,13 +485,12 @@ def run_check():
         f"Feed Health          : {feed_health}\n"
         f"Active Modalities    : {n_live}/3 (tilt/seismic/thermal)\n"
         f"Host                 : GitHub Actions (Automated 24/7)\n"
+        f"YouTube              : {yt_status}\n"
         f"```"
     )
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
     print(f"[+] Update dispatched to Discord. Verdict: {state} | Modalities live: {n_live}/3 | Consensus: {consensus}")
 
-    # Generate and upload the video to YouTube (includes Precursor alerts)
-    generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_sensor_time)
 
 
 def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time):
@@ -495,7 +498,15 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
     active_triggers = ["State I-1", "State I-0", "State D-1", "State A", "State P-1", "State P-0"]
     if not any(k in state for k in active_triggers):
         print("[*] Baseline state detected. Skipping YouTube upload to conserve quota.")
-        return
+        return "skipped (baseline state)"
+
+    # Throttle to 2 uploads/day (00 and 12 UTC): YouTube Data API quota is
+    # 10,000 units/day and each upload costs ~1,600. Unthrottled State A
+    # would attempt 8/day and burn the quota by mid-afternoon.
+    now_hour = datetime.now(timezone.utc).hour
+    if now_hour not in (0, 12):
+        print(f"[*] YouTube throttle: uploads only at 00/12 UTC (now {now_hour:02d} UTC). Skipping.")
+        return "skipped (throttled 2x/day for API quota)"
 
     try:
         import matplotlib.pyplot as plt
@@ -582,10 +593,14 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
 
         # Trigger YouTube Upload
         from upload_youtube import upload_alert_video
-        upload_alert_video(video_path, state, v_net, m_net, peak_ratio, latest_time)
+        url = upload_alert_video(video_path, state, v_net, m_net, peak_ratio, latest_time)
+        if url:
+            return f"uploaded {url}"
+        return "FAILED (see Actions log; likely expired YOUTUBE_REFRESH_TOKEN)"
 
     except Exception as e:
         print(f"[!] Video generation/upload failed: {e}")
+        return f"FAILED: {e}"
 
 
 if __name__ == "__main__":
