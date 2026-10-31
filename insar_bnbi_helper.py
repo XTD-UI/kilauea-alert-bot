@@ -41,37 +41,86 @@ class InSARTiltIntegrator:
         df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
         return df[["timestamp_utc", "tilt_urad"]]
 
+    # Successor LiCSAR source (verified live 2026-10-31). The old
+    # COMET-LiCSAR-portal CSVs were retired with the portal, and Kīlauea was
+    # re-framed: the 08722 frames no longer exist. Current frames are
+    # 124A_06996_091406 (ascending) and 087D_07004_060904 (descending).
+    # The COMET Volcanic and Magmatic Deformation Portal serves the filtered
+    # LiCSBAS displacement cube as JSON; only the _filt export exists (_raw
+    # returns 404 for every frame checked).
+    INSAR_CUBE_URLS = {
+        "asc": "https://comet-volcanodb.org/data/disp_data/pacific_island/kilauea_124A_06996_091406_web_x50_filt.json",
+        "desc": "https://comet-volcanodb.org/data/disp_data/pacific_island/kilauea_087D_07004_060904_web_x50_filt.json",
+    }
+
+    def _fetch_cube_series(self, url):
+        """
+        Downloads one portal displacement cube and extracts the LOS time
+        series (mm) as the mean of the 5x5 grid window centred on the
+        caldera, skipping masked ('null') cells. Returns a DataFrame with
+        columns [date, los_mm], or None if the cube cannot be retrieved.
+        """
+        headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
+        cube = None
+        for attempt in range(2):
+            try:
+                r = requests.get(url, headers=headers, timeout=60)
+                if r.status_code == 200:
+                    cube = r.json()
+                    break
+                print(f"[-] InSAR cube returned HTTP {r.status_code} (attempt {attempt + 1}): {url}")
+            except Exception as e:
+                print(f"[!] InSAR cube fetch error (attempt {attempt + 1}): {e}")
+        if cube is None:
+            return None
+
+        xs = np.asarray(cube["x"], dtype=float)
+        ys = np.asarray(cube["y"], dtype=float)
+        lat0, lon0 = self.caldera_coords
+        ix = int(np.argmin(np.abs(xs - lon0)))
+        iy = int(np.argmin(np.abs(ys - lat0)))
+
+        rows = []
+        for date, grid in zip(cube["dates"], cube["data_filt"]):
+            vals = []
+            for j in range(max(0, iy - 2), min(len(ys), iy + 3)):
+                for i in range(max(0, ix - 2), min(len(xs), ix + 3)):
+                    v = grid[j][i]
+                    if v is not None and v != "null":
+                        vals.append(float(v))
+            if len(vals) >= 5:
+                rows.append({"date": date, "los_mm": float(np.mean(vals))})
+
+        if not rows:
+            return None
+        return pd.DataFrame(rows)
+
     def fetch_live_kilauea_insar(self):
         """
         Queries pre-processed Sentinel-1 Kīlauea InSAR displacement time series
-        for Ascending (Track 124A) and Descending (Track 087D) frames.
+        for Ascending (Track 124A) and Descending (Track 087D) frames from the
+        COMET volcano deformation portal (LiCSAR/LiCSBAS filtered cubes).
         Falls back to local CSVs if present in the repository.
+        Returns (df_asc, df_desc), or (None, None) when the source cannot be
+        reached — callers must report that as DOWN, not as standby.
         """
         # 1. Check local files first
         if os.path.exists("insar_asc.csv") and os.path.exists("insar_desc.csv"):
             print("[+] Using local InSAR CSV files.")
             return pd.read_csv("insar_asc.csv"), pd.read_csv("insar_desc.csv")
 
-        # 2. Query automated volcanic displacement feeds (LiCSAR / public geodetic mirrors)
-        asc_url = "https://comet.nerc.ac.uk/COMET-LiCSAR-portal/data/volcanoes/0802-01/124A_08722_131313/disp_timeseries.csv"
-        desc_url = "https://comet.nerc.ac.uk/COMET-LiCSAR-portal/data/volcanoes/0802-01/087D_08722_131313/disp_timeseries.csv"
+        # 2. Query the portal displacement cubes
+        print("[+] Checking COMET portal Sentinel-1 InSAR displacement cubes...")
+        df_asc = self._fetch_cube_series(self.INSAR_CUBE_URLS["asc"])
+        df_desc = self._fetch_cube_series(self.INSAR_CUBE_URLS["desc"])
 
-        try:
-            print("[+] Checking remote Sentinel-1 InSAR displacement archive...")
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"}
-            r_asc = requests.get(asc_url, headers=headers, timeout=10)
-            r_desc = requests.get(desc_url, headers=headers, timeout=10)
-
-            if r_asc.status_code == 200 and r_desc.status_code == 200:
-                df_asc = pd.read_csv(io.StringIO(r_asc.text))
-                df_desc = pd.read_csv(io.StringIO(r_desc.text))
-                return df_asc, df_desc
-            else:
-                print(f"[-] Remote InSAR archive returned status: Asc {r_asc.status_code}, Desc {r_desc.status_code}")
-                return None, None
-        except Exception as e:
-            print(f"[!] Remote InSAR check notice: {e}")
+        if df_asc is None or df_desc is None:
+            print("[-] InSAR source unreachable: one or both displacement cubes failed to load.")
             return None, None
+
+        print(f"[+] InSAR cubes loaded: Asc {len(df_asc)} epochs to {df_asc['date'].iloc[-1]}, "
+              f"Desc {len(df_desc)} epochs to {df_desc['date'].iloc[-1]}")
+        return df_asc, df_desc
 
     def parse_insar_pairs(self, asc_data, desc_data):
         """
