@@ -343,24 +343,37 @@ def run_check():
         consensus += f" [{', '.join(stale_keys)} STALE, not voting]"
     print(f"[+] Modality consensus: {consensus} | live {n_live}/3")
 
-    # 2b. Check for InSAR satellite data
-    insar_status = "Standby (Awaiting next 6-12d orbital pass)"
+    # 2b. Check for InSAR satellite data. The status line must say what
+    # actually happened: DOWN when the source fails, STALE when the newest
+    # synchronized pair is old, Active only for a current synchronized pair.
+    # (The previous default printed "Standby" even when the feed was dead.)
+    insar_status = "DOWN — InSAR check did not complete"
     insar_metrics_text = ""
     try:
         df_asc, df_desc = integrator.fetch_live_kilauea_insar()
-        if df_asc is not None and df_desc is not None:
+        if df_asc is None or df_desc is None:
+            insar_status = "DOWN — InSAR source unreachable (portal returned no data)"
+        else:
             df_insar = integrator.parse_insar_pairs(df_asc, df_desc)
-            if df_insar is not None and len(df_insar) > 0:
+            if df_insar is None or len(df_insar) == 0:
+                insar_status = "DOWN — InSAR pairs could not be synchronized"
+            else:
                 aligned_df = integrator.align_insar_with_tilt(primary_df, df_insar)
                 if "vertical_disp_mm" in aligned_df.columns:
                     valid_vert = aligned_df["vertical_disp_mm"].dropna()
                     if len(valid_vert) > 0:
                         last_vert = valid_vert.iloc[-1]
-                        insar_status = "Active Dual-Pair Synchronized"
+                        last_epoch = df_insar["timestamp_utc"].max()
+                        age_days = (datetime.now(timezone.utc) - last_epoch.to_pydatetime()).days
+                        if age_days > 21:
+                            insar_status = f"STALE — last synchronized pair {last_epoch.date()} ({age_days}d old)"
+                        else:
+                            insar_status = "Active Dual-Pair Synchronized"
                         insar_metrics_text = (
-                            f"\nInSAR Vert Disp      : {last_vert:+.2f} mm (Decomposed U)"
+                            f"\nInSAR Vert Disp      : {last_vert:+.2f} mm (Decomposed U, epoch {last_epoch.date()})"
                         )
     except Exception as e:
+        insar_status = f"DOWN — InSAR check error: {e}"
         print(f"[!] InSAR check notice: {e}")
 
     # 3. Spatial Triad Aggregation & Network Operators
