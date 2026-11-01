@@ -513,12 +513,18 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         print("[*] Baseline state detected. Skipping YouTube upload to conserve quota.")
         return "skipped (baseline state)"
 
-    # Throttle to 2 uploads/day (00 and 12 UTC): YouTube Data API quota is
-    # 10,000 units/day and each upload costs ~1,600. Unthrottled State A
-    # would attempt 8/day and burn the quota by mid-afternoon.
+    # Throttle to ~2 uploads/day around the 00 and 12 UTC slots: YouTube
+    # Data API quota is 10,000 units/day and each upload costs ~1,600.
+    # Unthrottled State A would attempt 8/day and burn the quota by
+    # mid-afternoon. GitHub's scheduler, though, starts runs with heavy
+    # jitter (observed 2026-10-31: the 12:00 UTC slot actually executed at
+    # 11:50 UTC, and another run landed ~2h late), so an exact-hour gate
+    # silently skips nearly every slot. The gate is therefore a window,
+    # +/-2h around each slot. Worst case ~5 attempts/day = ~8,000 units,
+    # still under quota; the typical case is one attempt per slot.
     now_hour = datetime.now(timezone.utc).hour
-    if now_hour not in (0, 12):
-        print(f"[*] YouTube throttle: uploads only at 00/12 UTC (now {now_hour:02d} UTC). Skipping.")
+    if now_hour not in (22, 23, 0, 1, 2, 10, 11, 12, 13, 14):
+        print(f"[*] YouTube throttle: upload windows around 00/12 UTC (now {now_hour:02d} UTC). Skipping.")
         return "skipped (throttled 2x/day for API quota)"
 
     try:
