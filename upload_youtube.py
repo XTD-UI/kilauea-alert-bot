@@ -40,10 +40,21 @@ def upload_alert_video(video_path, state, v_net, m_net, tremor_ratio, timestamp_
             f"Network Balance (V): {v_net:+.4f}\n"
             f"Network Momentum (M): {m_net:.4f}\n"
             f"Tremor Amplification: {tremor_ratio:.1f}x Baseline\n\n"
-            f"--- DISCLAIMER & ATTRIBUTION ---\n"
-            f"This automated video presents an experimental computational data model (BNBI) for scientific research and educational demonstration only.\n"
-            f"It is NOT an official volcano hazard warning, forecast, or evacuation advisory.\n"
-            f"For all official volcano alerts and safety directives, consult the USGS Hawaiian Volcano Observatory (HVO): https://www.usgs.gov/observatories/hvo\n"
+            f"--- KĪLAUEA RUNNER — WHAT THIS IS ---\n\n"
+            f"Kilauea Runner is an independent, automated monitoring and visualization project from Observer 1.0. "
+            f"It periodically reads public Kīlauea telemetry and remote-sensing indicators — including tilt/deformation, "
+            f"axis/orientation measures, and SAR/satellite products where available — and renders them as a state panel/video.\n\n"
+            f"The state labels shown in these videos are the Runner's own internal shorthand for the pattern it is reading "
+            f"at that moment. They are not USGS alert levels, and they are not eruption predictions.\n\n"
+            f"This channel is a digital lens perspective: a way of watching the mountain's baseline behavior over time. "
+            f"It is an observation and research notebook, not a forecast and not an official bulletin.\n\n"
+            f"--- DISCLAIMER ---\n\n"
+            f"Not affiliated with, endorsed by, or a substitute for the U.S. Geological Survey (USGS), the Hawaiian Volcano "
+            f"Observatory (HVO), or any government agency. For official eruption status, hazard information, and safety "
+            f"guidance, rely only on USGS/HVO (https://www.usgs.gov/observatories/hvo) and local emergency authorities.\n\n"
+            f"Do not use these videos for evacuation, travel, property, or personal-safety decisions. Data may be delayed, "
+            f"incomplete, automatically processed, revised, or contain errors. This project is for observation, education, "
+            f"and independent research only.\n\n"
             f"Raw tilt and seismic telemetry provided courtesy of the U.S. Geological Survey."
         )
 
@@ -64,7 +75,7 @@ def upload_alert_video(video_path, state, v_net, m_net, tremor_ratio, timestamp_
         print(f"[+] Uploading {video_path} to YouTube...")
         request = youtube.videos().insert(part="snippet,status", body=body, media_body=media)
         response = request.execute()
-        
+
         video_url = f"https://youtu.be/{response.get('id')}"
         print(f"[+] YouTube Upload Successful: {video_url}")
         return video_url
