@@ -101,6 +101,25 @@ def format_p3_strip(state):
     except Exception:
         return None
 
+
+def format_benchmark_segment(state):
+    # Readout benchmark segment: the previous episode's reference spend
+    # (urad) from the same P-3 state the strip renders -- in the frozen
+    # P-3 framing, the spend is the mountain's own last-cycle anchor: the
+    # inflation it had built before the episode let go, and the figure
+    # recharge is measured against. Display text only; it feeds no
+    # operator, threshold or comparison. Any problem -- no state, field
+    # missing or malformed -- yields "n/a"; there is no static fallback.
+    try:
+        if not state:
+            return "n/a"
+        spend = state.get("reference_spend_urad")
+        if spend is None:
+            return "n/a"
+        return f"prev episode spend {float(spend):.1f} µrad"
+    except Exception:
+        return "n/a"
+
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
@@ -291,7 +310,10 @@ def run_check():
 
     # P-3 strip: rendered on the Discord card and the video panel below.
     # None (state file absent/unreadable) leaves both posts unchanged.
-    p3_strip = format_p3_strip(load_p3_state())
+    # The same loaded state also feeds the readout's benchmark segment.
+    p3_state = load_p3_state()
+    p3_strip = format_p3_strip(p3_state)
+    benchmark_segment = format_benchmark_segment(p3_state)
 
     # 1. Gather Telemetry across the Tri-Station Network
     station_metrics = {}
@@ -544,7 +566,7 @@ def run_check():
         f"Latest Sensor Reading: {latest_sensor_time}\n"
         f"Network Balance (V)  : {v_net:+.4f} (Bounded [-1, +1]) | Phase Vel (V_dot): {v_dot_net:+.4f}\n"
         f"Network Momentum (M) : {m_net:.4f}\n"
-        f"Peak Amplification   : {peak_ratio:.1f}x Baseline (Benchmark: {PRECURSOR_TARGET_RATIO:.0f}x, Alert: 5.0x)\n"
+        f"Peak Amplification   : {peak_ratio:.1f}x Baseline (Benchmark: {benchmark_segment}, Alert: 5.0x)\n"
         f"Spatial Dynamics     : {spatial_summary}\n"
         f"Cycle Phase          : {cycle_phase}\n"
         f"Predictive Outlook   : {outlook}\n"
