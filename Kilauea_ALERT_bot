@@ -49,6 +49,15 @@ try:
 except ImportError:
     thermal_bnbi = None
 
+# Optional P-3 pantry archiver (graceful if absent — same pattern as above).
+# dump_uwd_series() only writes a staging CSV at the end of run_check();
+# it never raises and never touches the Discord/YouTube dispatch path.
+try:
+    from tilt_archive import dump_uwd_series
+except ImportError:
+    def dump_uwd_series(*args, **kwargs):
+        return False
+
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
@@ -503,6 +512,14 @@ def run_check():
     )
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
     print(f"[+] Update dispatched to Discord. Verdict: {state} | Modalities live: {n_live}/3 | Consensus: {consensus}")
+
+    # P-3 pantry: hand this run's live-traced UWD series to the archiver.
+    # The video upload (above, inside generate_and_upload_video) and the
+    # Discord dispatch (just above) have already happened, and
+    # dump_uwd_series() never raises — so this cannot affect the posts.
+    # The workflow's archive step appends the dump to
+    # data/tilt_series_runner.csv and commits it after this script exits.
+    dump_uwd_series(primary_df, station_metrics["UWD"]["src"], now)
 
 
 
