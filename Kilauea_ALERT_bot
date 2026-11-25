@@ -58,6 +58,49 @@ except ImportError:
     def dump_uwd_series(*args, **kwargs):
         return False
 
+
+# P-3 strip state (data/p3_state.json, maintained by Muse's HVO capture
+# job from HVO's published figures; rule frozen 2026-11-25). The bot only
+# renders it. Any problem -- file missing, malformed, wrong version --
+# returns None and the posts are exactly as before this strip existed.
+def load_p3_state():
+    try:
+        import json
+        here = os.path.dirname(os.path.abspath(__file__))
+        for path in (os.path.join(here, "data", "p3_state.json"),
+                     os.path.join("data", "p3_state.json")):
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    state = json.load(fh)
+                if isinstance(state, dict) and state.get("version") == 1:
+                    return state
+                return None
+        return None
+    except Exception:
+        return None
+
+
+def format_p3_strip(state):
+    try:
+        if not state:
+            return None
+        ep = state.get("cycle_episode")
+        spend = float(state.get("reference_spend_urad"))
+        line_at = float(state.get("threshold_fraction", 0.89))
+        status = str(state.get("status") or "RECHARGING")
+        latest = state.get("latest_reinflation_urad")
+        if latest is None:
+            return (f"P-3 \u00b7 Ep {ep} cycle \u00b7 Recovery -- of {spend:.1f} urad spend "
+                    f"(line at {line_at:.2f}) \u00b7 {status} \u00b7 HVO figure pending")
+        frac = float(latest) / spend if spend else 0.0
+        strip = (f"P-3 \u00b7 Ep {ep} cycle \u00b7 Recovery {frac:.2f} of {spend:.1f} urad spend "
+                 f"(line at {line_at:.2f}) \u00b7 {status}")
+        if status == "DETECTION" and state.get("detection_time_utc"):
+            strip += f" \u00b7 clock running from {state['detection_time_utc']}"
+        return strip
+    except Exception:
+        return None
+
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
 
@@ -245,6 +288,10 @@ def fetch_station_telemetry(code, config):
 def run_check():
     now = datetime.now(timezone.utc)
     integrator = InSARTiltIntegrator(incidence_angle_deg=35.0)
+
+    # P-3 strip: rendered on the Discord card and the video panel below.
+    # None (state file absent/unreadable) leaves both posts unchanged.
+    p3_strip = format_p3_strip(load_p3_state())
 
     # 1. Gather Telemetry across the Tri-Station Network
     station_metrics = {}
@@ -483,6 +530,8 @@ def run_check():
     feed_health = ("all feeds live" if not stale_keys
                    else "STALE: " + ", ".join(stale_keys) + " (not voting; alerts on stale data suppressed)")
 
+    p3_block = f"{p3_strip}\n" if p3_strip else ""
+
     # Video first: the Discord post reports the YouTube upload status below
     yt_status = generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio,
                                          spatial_summary, latest_sensor_time)
@@ -508,6 +557,7 @@ def run_check():
         f"Active Modalities    : {n_live}/3 (tilt/seismic/thermal)\n"
         f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"YouTube              : {yt_status}\n"
+        f"{p3_block}"
         f"```"
     )
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
@@ -601,6 +651,19 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         for spine in ax2.spines.values():
             spine.set_color("#37474f")
         ax2.set_ylabel("Ground Tilt (µrad)", color="#cfd8dc")
+
+        # P-3 strip along the footer (only when the state file loaded;
+        # absent state leaves the panel exactly as before)
+        p3_strip = format_p3_strip(load_p3_state())
+        if p3_strip:
+            fig.text(
+                0.5, 0.045,
+                p3_strip,
+                ha="center",
+                fontsize=9,
+                color="#90a4ae",
+                weight="bold",
+            )
 
         # Disclaimer banner across bottom
         fig.text(
