@@ -107,18 +107,36 @@ def format_benchmark_segment(state):
     # (urad) from the same P-3 state the strip renders -- in the frozen
     # P-3 framing, the spend is the mountain's own last-cycle anchor: the
     # inflation it had built before the episode let go, and the figure
-    # recharge is measured against. Display text only; it feeds no
-    # operator, threshold or comparison. Any problem -- no state, field
-    # missing or malformed -- yields "n/a"; there is no static fallback.
+    # recharge is measured against. Provenance rides along when the
+    # state carries it: the spend is named for the episode it belongs
+    # to (the one before the state's current cycle), and HVO's latest
+    # published re-inflation for the current cycle is appended as a raw
+    # urad value (the strip already shows the recovery fraction; this
+    # does not repeat it). Display text only; it feeds no operator,
+    # threshold or comparison. Any problem -- no state, spend missing
+    # or malformed -- yields "n/a"; there is no static fallback. A
+    # missing episode id or re-inflation figure drops only that element.
     try:
         if not state:
             return "n/a"
         spend = state.get("reference_spend_urad")
         if spend is None:
             return "n/a"
-        return f"prev episode spend {float(spend):.1f} µrad"
+        spend = float(spend)
     except Exception:
         return "n/a"
+    ep = state.get("cycle_episode")
+    if isinstance(ep, int) and not isinstance(ep, bool) and ep >= 2:
+        segment = f"Ep {ep - 1} spend {spend:.1f} µrad"
+    else:
+        segment = f"prev episode spend {spend:.1f} µrad"
+    try:
+        latest = state.get("latest_reinflation_urad")
+        if latest is not None:
+            segment += f" \u00b7 now at {float(latest):.1f} µrad"
+    except Exception:
+        pass
+    return segment
 
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
