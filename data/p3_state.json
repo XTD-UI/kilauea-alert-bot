@@ -4,9 +4,9 @@
   "reference_spend_urad": 18.0,
   "threshold_fraction": 0.89,
   "threshold_urad": 16.0,
-  "latest_reinflation_urad": 10.1,
-  "reinflation_asof": "2026-11-29",
+  "latest_reinflation_urad": 10.9,
+  "reinflation_asof": "2026-11-30",
   "status": "RECHARGING",
   "detection_time_utc": null,
-  "updated_utc": "2026-11-29T20:06:56Z"
+  "updated_utc": "2026-11-30T20:07:11Z"
 }
