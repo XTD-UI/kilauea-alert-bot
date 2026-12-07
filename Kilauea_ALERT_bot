@@ -620,19 +620,24 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         print("[*] Baseline state detected. Skipping YouTube upload to conserve quota.")
         return "skipped (baseline state)"
 
-    # Throttle to ~2 uploads/day around the 00 and 12 UTC slots: YouTube
+    # Throttle to ~3 uploads/day around the 00 and 12 UTC slots: YouTube
     # Data API quota is 10,000 units/day and each upload costs ~1,600.
     # Unthrottled State A would attempt 8/day and burn the quota by
     # mid-afternoon. GitHub's scheduler, though, starts runs with heavy
-    # jitter (observed 2026-10-31: the 12:00 UTC slot actually executed at
-    # 11:50 UTC, and another run landed ~2h late), so an exact-hour gate
-    # silently skips nearly every slot. The gate is therefore a window,
-    # +/-2h around each slot. Worst case ~5 attempts/day = ~8,000 units,
-    # still under quota; the typical case is one attempt per slot.
+    # jitter, so an exact-hour gate silently skips nearly every slot.
+    # The gate is therefore a window. It was +/-2h until 2026-12-07, when
+    # the run record (Dec 4-7) showed the scheduler actually delivering
+    # ~3 runs/day in clusters near 02, 12 and 20 UTC -- the 20 UTC cluster
+    # fell outside both +/-2h windows, so only ~2 of 3 runs could post.
+    # Widened to +/-4h (Tod's ruling, 2026-12-07): all three observed
+    # clusters are in-window, so the typical case is one attempt per run,
+    # ~3/day = ~4,800 units; a 5-attempt day is ~8,000, still under quota.
+    # The gate itself stays: a full 8-run delivery day unthrottled would
+    # still burn the quota by mid-afternoon.
     now_hour = datetime.now(timezone.utc).hour
-    if now_hour not in (22, 23, 0, 1, 2, 10, 11, 12, 13, 14):
+    if now_hour not in (20, 21, 22, 23, 0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16):
         print(f"[*] YouTube throttle: upload windows around 00/12 UTC (now {now_hour:02d} UTC). Skipping.")
-        return "skipped (throttled 2x/day for API quota)"
+        return "skipped (throttled ~3x/day for API quota)"
 
     try:
         import matplotlib.pyplot as plt
