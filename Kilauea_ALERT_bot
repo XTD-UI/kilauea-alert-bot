@@ -574,7 +574,8 @@ def run_check():
 
     # Video first: the Discord post reports the YouTube upload status below
     yt_status = generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio,
-                                         spatial_summary, latest_sensor_time)
+                                         spatial_summary, latest_sensor_time,
+                                         station_metrics={c: m["ratio"] for c, m in station_metrics.items()})
 
     alert_msg = (
         f"{status_emoji} **AUTOMATED KĪLAUEA TRI-MODALITY BNBI + INSAR MONITOR"
@@ -613,7 +614,598 @@ def run_check():
 
 
 
-def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time):
+# ---------------------------------------------------------------------------
+# Render v2 — animated panel (display only; wiring draft 2026-12-08).
+#
+# Fits the standalone draft renderer (render-v2/render_v2.py) into the bot
+# as its video renderer. Display only: no operator, threshold, state rule,
+# scoring, cadence-gate, upload-window, or upload-quota change anywhere.
+# Every number shown is a value the bot already computes.
+#
+# The four gaps from render-v2/BUILD-NOTES.md, and how each is closed here:
+#   Gap 1 (ticker memory)  -- load_last_panel() / save_last_panel():
+#       data/last_panel.json persists this panel for the next run's
+#       "what changed" ticker. First run with no predecessor hides the
+#       ticker line. NOTE: the file only survives between runs if the
+#       workflow commits it back (see WIRING-NOTES.md open item).
+#   Gap 2 (summit map)     -- station_metrics ({code: ratio}) is passed
+#       from run_check() through generate_and_upload_video() into the
+#       renderer. A station absent from the dict renders grey; no value
+#       is ever invented. Marker positions are the fixed display
+#       coordinates from the STATION_CONFIG labels; the inset stays
+#       captioned "SUMMIT MAP (SCHEMATIC)".
+#   Gap 3 (watch-lights)   -- _watch_lights() reads first_overflow_utc,
+#       continuous_overflows_utc, plateau_break_utc from data/p3_state.json
+#       (via the existing load_p3_state()). A lamp lights only when its
+#       field is non-null; old state files without the fields render all
+#       lamps dark. Plateau break is NEVER derived in-bot from the tilt
+#       series -- that would be a new detection rule, out of scope.
+#   Gap 4 (crater cam)     -- fetch_crater_cam(): GETs the K2cam M.jpg
+#       (fallback KWcam, then V1cam), saves it to a temp file, takes the
+#       frame timestamp from the response Last-Modified header. On ANY
+#       failure it returns (None, None, None) and the renderer draws the
+#       labeled placeholder box exactly as in the preview -- a cam outage
+#       can never block or delay a panel. Untested from this VM (USGS
+#       blocks this egress with 403); must be tested from the GitHub
+#       Actions runner, where the bot's USGS scrape works.
+#
+# The tilt trace renders primary_df from the bot's own USGS PNG scrape,
+# unchanged. The synthesized preview trace stays preview-only and never
+# enters this file. The tremor strip waveform is decorative synthetic
+# jitter scaled by the ratio, labeled with the ratio -- never presented
+# as seismic data.
+#
+# Output spec is unchanged: 1920x1080 MP4 via ffmpeg (libx264, yuv420p),
+# same video_path ("kilauea_alert.mp4") and the same YouTube upload call.
+# The only change is the frame content: 288 frames (24 fps x 12 s)
+# instead of one frame looped for 15 s. If the added job time ever
+# pinches, RENDER_V2_FPS / RENDER_V2_SECONDS drop to 18 x 10 (180 frames)
+# with no layout change.
+# ---------------------------------------------------------------------------
+import json
+import math
+import shutil
+import tempfile
+
+RENDER_V2_FPS = 24
+RENDER_V2_SECONDS = 12
+RENDER_V2_FRAMES = RENDER_V2_FPS * RENDER_V2_SECONDS  # 288
+
+# Crater-cam endpoints (BUILD-NOTES.md Gap 4). K2cam first, then KWcam,
+# then V1cam. USGS imagery is public domain.
+CAM_URLS = [
+    ("K2cam", "https://volcanoes.usgs.gov/cams/KI/K2cam/images/M.jpg"),
+    ("KWcam", "https://volcanoes.usgs.gov/cams/KI/KWcam/images/M.jpg"),
+    ("V1cam", "https://volcanoes.usgs.gov/cams/KI/V1cam/images/M.jpg"),
+]
+CAM_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+    "Referer": "https://www.usgs.gov/volcanoes/kilauea/webcams",
+}
+
+# Accent colors by state -- same mapping the current bot uses.
+STATE_ACCENTS = {
+    "P-0": "#e040fb",
+    "P-1": "#ffd700",
+    "I-1": "#ff5252",
+    "I-0": "#ffb74d",
+    "D-1": "#ffb74d",
+    "A": "#ffb74d",
+    "B": "#00e676",
+}
+
+BG = "#12151c"
+PANEL = "#1a1f2c"
+GRID = "#455a64"
+SPINE = "#37474f"
+TEXT = "#eceff1"
+MUTED = "#90a4ae"
+TRACE = "#00e676"
+TITLE_BLUE = "#64b5f6"
+
+DISCLAIMER = (
+    "EXPERIMENTAL COMPUTATIONAL MODEL (BNBI) \u2014 NOT OFFICIAL HAZARD DATA. "
+    "SOURCE: USGS HVO"
+)
+
+WATCH_LABELS = [
+    ("first_overflow", "1 \u00b7 FIRST OVERFLOW"),
+    ("continuous_overflows", "2 \u00b7 CONTINUOUS OVERFLOWS"),
+    ("plateau_break", "3 \u00b7 PLATEAU BREAK"),
+]
+
+
+def _last_panel_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "data", "last_panel.json")
+
+
+def load_last_panel():
+    # Gap 1 (read side): the previous panel's values for the "what changed"
+    # ticker. None on the first run after wiring, or when the file is
+    # missing/malformed/incomplete -- the ticker line hides that once,
+    # exactly as the P-3 strip hides itself when its state file is absent.
+    try:
+        for path in (_last_panel_path(), os.path.join("data", "last_panel.json")):
+            if os.path.exists(path):
+                with open(path, "r", encoding="utf-8") as fh:
+                    prev = json.load(fh)
+                if (isinstance(prev, dict)
+                        and all(k in prev for k in ("time", "v_net", "m_net", "peak_ratio"))):
+                    return prev
+                return None
+        return None
+    except Exception:
+        return None
+
+
+def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac):
+    # Gap 1 (write side): persist this panel at the end of a successful
+    # video render. Never raises -- a failed write only costs the next
+    # run's ticker line, never the panel or the upload.
+    try:
+        payload = {"time": time_str, "v_net": v_net, "m_net": m_net,
+                   "peak_ratio": peak_ratio, "recovery_frac": recovery_frac}
+        path = _last_panel_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+    except Exception as e:
+        print(f"[!] last_panel write failed (ticker will hide next run): {e}")
+
+
+def fetch_crater_cam(workdir):
+    # Gap 4: newest USGS HVO summit webcam still. Tries K2cam, then KWcam,
+    # then V1cam; the frame's timestamp comes from the response
+    # Last-Modified header. Returns (image_path, cam_name, timestamp_str)
+    # or (None, None, None) on ANY failure -- the caller renders the
+    # labeled placeholder instead, so a cam outage never blocks a panel.
+    for name, url in CAM_URLS:
+        try:
+            resp = requests.get(url, headers=CAM_HEADERS, timeout=15)
+            if resp.status_code != 200 or not resp.content:
+                print(f"[!] Cam {name}: HTTP {resp.status_code}; trying next.")
+                continue
+            img_path = os.path.join(workdir, f"cam_{name}.jpg")
+            with open(img_path, "wb") as fh:
+                fh.write(resp.content)
+            ts = None
+            lm = resp.headers.get("Last-Modified")
+            if lm:
+                try:
+                    from email.utils import parsedate_to_datetime
+                    ts = parsedate_to_datetime(lm).strftime("%Y-%m-%d %H:%M UTC")
+                except Exception:
+                    ts = None
+            return img_path, name, ts
+        except Exception as e:
+            print(f"[!] Cam {name} fetch failed: {e}; trying next.")
+    return None, None, None
+
+
+def _split_state(state):
+    # "State I-1 (High-Velocity Inflation Surge)" -> ("I-1", "High-Velocity
+    # Inflation Surge"). Splits on the " (" seam, the same seam the draft
+    # renderer uses; falls back to the whole string as the code.
+    s = str(state or "").strip()
+    if s.startswith("State "):
+        s = s[len("State "):]
+    if " (" in s:
+        code, label = s.split(" (", 1)
+        return code.strip(), label.rstrip(")").strip()
+    return s, ""
+
+
+def _watch_lights(p3_state):
+    # Gap 3: a lamp lights only when its overflow field is non-null.
+    # Old state files lack the fields entirely -- all lamps dark, which is
+    # also the truthful state for the current cycle (HVO reported no
+    # overflows). Plateau break is a state-file field, never derived here.
+    if not p3_state:
+        return {"first_overflow": 0, "continuous_overflows": 0, "plateau_break": 0}
+    return {
+        "first_overflow": 1 if p3_state.get("first_overflow_utc") else 0,
+        "continuous_overflows": 1 if p3_state.get("continuous_overflows_utc") else 0,
+        "plateau_break": 1 if p3_state.get("plateau_break_utc") else 0,
+    }
+
+
+def _recovery_frac(p3_state):
+    # The P-3 recovery fraction the ticker compares -- latest re-inflation
+    # over the reference spend, both already in data/p3_state.json. None
+    # when either figure is absent (HVO figure pending); the ticker then
+    # omits the recovery segment instead of showing a made-up number.
+    try:
+        if not p3_state:
+            return None
+        latest = p3_state.get("latest_reinflation_urad")
+        spend = p3_state.get("reference_spend_urad")
+        if latest is None or spend is None or float(spend) == 0:
+            return None
+        return float(latest) / float(spend)
+    except Exception:
+        return None
+
+
+def _state_float(p3_state, key):
+    try:
+        if not p3_state or p3_state.get(key) is None:
+            return None
+        return float(p3_state[key])
+    except Exception:
+        return None
+
+
+def ease(x):
+    x = min(max(x, 0.0), 1.0)
+    return 1 - (1 - x) ** 3
+
+
+def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, tremor_scroll,
+               tremor_gain, pulse):
+    # One completed-or-partial frame of the render-v2 panel. Ported from
+    # render-v2/render_v2.py draw_frame(); the only differences are the
+    # absence guards below (prev panel, P-3 figures, P-3 state) so a
+    # missing file degrades a single element instead of failing a render.
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.dates as mdates
+    from matplotlib.patches import Ellipse, FancyBboxPatch, Polygon, Rectangle
+
+    accent = STATE_ACCENTS.get(d["state_code"], "#ffb74d")
+    fig = plt.figure(figsize=(19.2, 10.8), dpi=100, facecolor=BG)
+    fig.patch.set_edgecolor(accent)
+    fig.patch.set_linewidth(4)
+
+    # ---- header -----------------------------------------------------------
+    axh = fig.add_axes([0.0, 0.815, 1.0, 0.175])
+    axh.set_xlim(0, 100)
+    axh.set_ylim(0, 10)
+    axh.axis("off")
+    axh.text(1.2, 7.6, "K\u012aLAUEA GEODETIC & SEISMIC MONITOR",
+             color=TITLE_BLUE, fontsize=18.5, weight="bold", va="center")
+    axh.text(1.2, 4.9, f"PANEL: {d['latest_time']}",
+             color=MUTED, fontsize=14.5, va="center")
+    axh.text(1.2, 2.2, "UWD \u00b7 NW SUMMIT RIM \u2014 48H TILT",
+             color=MUTED, fontsize=12.5, va="center")
+
+    # state badge
+    badge = FancyBboxPatch((29.0, 1.2), 13.8, 7.6,
+                           boxstyle="round,pad=0.25,rounding_size=0.7",
+                           facecolor=accent, edgecolor="none")
+    axh.add_patch(badge)
+    axh.text(35.9, 5.0, f"STATE {d['state_code']}", color="#12151c",
+             fontsize=33, weight="bold", ha="center", va="center")
+    axh.text(44.2, 6.6, d["state_label"], color=TEXT, fontsize=16,
+             weight="bold", va="center")
+    axh.text(44.2, 3.7, d["spatial_summary"], color=MUTED, fontsize=14,
+             va="center")
+
+    # big metrics (right)
+    metrics = [
+        (69.0, "BALANCE  V", f"{d['v_net']:+.4f}"),
+        (80.0, "MOMENTUM  M", f"{d['m_net']:.4f}"),
+        (90.5, "TREMOR", f"{d['peak_ratio']:.1f}\u00d7"),
+    ]
+    for x, label, value in metrics:
+        axh.text(x, 7.4, label, color=MUTED, fontsize=13, ha="center",
+                 va="center", weight="bold")
+        axh.text(x, 3.9, value, color=TEXT, fontsize=30, ha="center",
+                 va="center", weight="bold")
+
+    # ---- tilt trace (primary_df from the bot's own USGS PNG scrape) ------
+    axt = fig.add_axes([0.045, 0.205, 0.545, 0.565])
+    axt.set_facecolor(PANEL)
+    n_show = max(2, int(len(times) * trace_frac))
+    axt.plot(times[:n_show], tilt[:n_show], color=TRACE, lw=3.5,
+             solid_capstyle="round")
+    axt.axhline(0, color=MUTED, lw=1.2, ls="--", alpha=0.7)
+    hx, hy = times[n_show - 1], tilt[n_show - 1]
+    axt.scatter([hx], [hy], s=140 + 90 * pulse, color=accent, zorder=5,
+                edgecolor="#ffffff", linewidth=1.5, clip_on=False)
+    axt.set_xlim(times[0], times[-1])
+    lo = min(tilt.min(), -0.45)
+    hi = max(tilt.max(), 0.75)
+    axt.set_ylim(lo - 0.05, hi + 0.08)
+    axt.set_title("U\u0113kahuna (UWD) Tilt Trajectory \u2014 48 Hours",
+                  color="#cfd8dc", fontsize=17, pad=8)
+    axt.set_ylabel("Ground Tilt (\u00b5rad)", color="#cfd8dc", fontsize=15)
+    axt.tick_params(colors=MUTED, labelsize=14)
+    axt.grid(True, linestyle="--", alpha=0.3, color=GRID)
+    axt.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
+    for spine in axt.spines.values():
+        spine.set_color(SPINE)
+
+    # ---- crater-cam inset (USGS HVO summit webcam, public domain) ---------
+    # Sits in the trace's empty upper-left. With a fetched still it shows
+    # the image with camera name + the frame's own timestamp; without one
+    # it draws the labeled placeholder -- a cam outage never blocks a panel.
+    axc = fig.add_axes([0.058, 0.578, 0.235, 0.162])
+    axc.set_xlim(0, 10)
+    axc.set_ylim(0, 10)
+    axc.axis("off")
+    axc.add_patch(Rectangle((0, 0), 10, 10, facecolor="#0d0f14",
+                            edgecolor=MUTED, lw=1.5, zorder=1))
+    cam_img = d.get("cam_image")
+    if cam_img and os.path.exists(cam_img):
+        from PIL import Image as PILImage
+        axc.imshow(PILImage.open(cam_img), extent=(0.15, 9.85, 2.1, 9.85),
+                   aspect="auto", zorder=2)
+        caption = (f"USGS {d.get('cam_name', 'K2cam')} \u00b7 "
+                   f"{d.get('cam_timestamp', '')}")
+    else:
+        axc.text(5, 6.9, "USGS K2cam", color=TEXT, fontsize=14, weight="bold",
+                 ha="center", va="center", zorder=3)
+        axc.text(5, 5.2, "U\u0113kahuna bluff \u2014 live frame at render time",
+                 color=MUTED, fontsize=11, ha="center", va="center", zorder=3)
+        caption = "USGS K2cam \u00b7 LIVE FRAME AT RENDER TIME"
+    axc.text(5, 1.05, caption, color=MUTED, fontsize=10.5, ha="center",
+             va="center", zorder=3)
+
+    # ---- balance beam (V) -------------------------------------------------
+    axb = fig.add_axes([0.625, 0.615, 0.355, 0.155])
+    axb.set_xlim(-1.3, 1.3)
+    axb.set_ylim(-0.95, 1.0)
+    axb.axis("off")
+    axb.set_facecolor(PANEL)
+    ang = math.radians(v_disp * 12.0)
+    bx, by = 1.02 * math.cos(ang), 1.02 * math.sin(ang)
+    axb.plot([-bx, bx], [-by, by], color=accent, lw=9, solid_capstyle="round",
+             zorder=3)
+    axb.scatter([-bx, bx], [-by, by], s=170, color=accent, zorder=4,
+                edgecolor="#ffffff", linewidth=1.2)
+    axb.add_patch(Polygon([(-0.17, -0.08), (0.17, -0.08), (0, -0.52)],
+                          closed=True, color=MUTED, zorder=2))
+    axb.scatter([0], [0], s=60, color=TEXT, zorder=5)
+    axb.plot([-1.0, 1.0], [-0.72, -0.72], color=SPINE, lw=3)
+    axb.scatter([v_disp], [-0.72], marker="^", s=150, color=TEXT, zorder=5)
+    for xv, lab in [(-1.0, "-1"), (0.0, "0"), (1.0, "+1")]:
+        axb.text(xv, -0.93, lab, color=MUTED, fontsize=12.5, ha="center")
+    axb.text(-1.24, 0.62, "DRAIN", color=MUTED, fontsize=13, weight="bold")
+    axb.text(1.24, 0.62, "INFLATE", color=MUTED, fontsize=13, weight="bold",
+             ha="right")
+    axb.text(0, 0.86, "BALANCE (V)", color="#cfd8dc", fontsize=15,
+             ha="center", weight="bold")
+
+    # ---- fill tank (P-3 recovery) -----------------------------------------
+    spend = d.get("p3_spend_urad")
+    latest = d.get("p3_latest_urad")
+    thresh_frac = d.get("p3_threshold_fraction") or 0.89
+    frac = (latest / spend) if (spend and latest is not None) else 0.0
+    frac_known = latest is not None and bool(spend)
+    top = (spend + 1.0) if spend else 19.0
+    ep = d.get("p3_cycle_episode")
+    axtank = fig.add_axes([0.605, 0.205, 0.185, 0.385])
+    axtank.set_xlim(0, 10)
+    axtank.set_ylim(0, top)
+    axtank.axis("off")
+    axtank.set_facecolor(PANEL)
+    if spend is None:
+        # No P-3 state file: the tank cannot be drawn truthfully, so it
+        # says so instead of inventing a spend. (Same absence rule as the
+        # old footer strip, which simply hid itself.)
+        axtank.text(5, top / 2, "P-3 STATE\nUNAVAILABLE", color=MUTED,
+                    fontsize=13, ha="center", va="center", weight="bold")
+    else:
+        line = thresh_frac * spend
+        axtank.add_patch(Rectangle((3.4, 0), 3.4, spend, fill=False,
+                                   edgecolor=MUTED, lw=2.5))
+        axtank.add_patch(Rectangle((3.4, 0), 3.4, fill_disp,
+                                   facecolor=accent, alpha=0.85, edgecolor="none"))
+        axtank.plot([2.9, 7.3], [line, line], color=accent, lw=2.5, ls=(0, (5, 3)))
+        axtank.plot([2.9, 7.3], [spend, spend], color=TEXT, lw=2)
+        axtank.text(3.15, line, f"{line:.1f}\nP-3 LINE", color=accent, fontsize=12,
+                    va="center", ha="right", weight="bold")
+        prev_ep = f"EP {ep - 1} SPEND" if isinstance(ep, int) and ep >= 2 else "PREV EP SPEND"
+        axtank.text(3.15, spend, f"{spend:.1f}\n{prev_ep}", color=TEXT,
+                    fontsize=12, va="center", ha="right", weight="bold")
+
+    # tank figures (own axes so the big number can sit beside the tank).
+    # latest None (HVO figure pending) renders the tank empty -- the same
+    # condition the old strip already handled -- with "--" figures.
+    axf = fig.add_axes([0.748, 0.205, 0.095, 0.385])
+    axf.set_xlim(0, 10)
+    axf.set_ylim(0, 10)
+    axf.axis("off")
+    axf.text(0.5, 9.7, "P-3 RECOVERY", color="#cfd8dc", fontsize=12.5,
+             weight="bold", va="center")
+    axf.text(0.5, 8.2, f"{latest:.1f}" if latest is not None else "--",
+             color=TEXT, fontsize=31, weight="bold", va="center")
+    axf.text(0.5, 6.1, "\u00b5rad recovered", color=MUTED, fontsize=12.5,
+             va="center")
+    if frac_known:
+        axf.text(0.5, 4.3, f"{frac:.2f} of {spend:.1f}", color=TEXT, fontsize=15.5,
+                 weight="bold", va="center")
+    elif spend:
+        axf.text(0.5, 4.3, f"-- of {spend:.1f}", color=TEXT, fontsize=15.5,
+                 weight="bold", va="center")
+    else:
+        axf.text(0.5, 4.3, "--", color=TEXT, fontsize=15.5,
+                 weight="bold", va="center")
+    axf.text(0.5, 2.4, d.get("p3_status") or "--", color=accent, fontsize=14,
+             weight="bold", va="center")
+
+    # ---- summit map inset (schematic) --------------------------------------
+    axm = fig.add_axes([0.845, 0.435, 0.14, 0.155])
+    axm.set_xlim(0, 10)
+    axm.set_ylim(0, 6)
+    axm.set_aspect("equal")
+    axm.axis("off")
+    axm.set_facecolor(PANEL)
+    axm.add_patch(Ellipse((3.1, 3.3), 3.6, 2.7, fill=False, edgecolor=MUTED,
+                          lw=1.8))
+    axm.add_patch(Ellipse((3.1, 3.3), 1.7, 1.2, fill=False, edgecolor=SPINE,
+                          lw=1.2))
+    axm.plot([4.4, 9.7], [2.9, 2.0], color=SPINE, lw=5, alpha=0.8,
+             solid_capstyle="round")
+    # Fixed display coordinates from the STATION_CONFIG labels
+    # (UWD NW summit rim, SDH SW caldera rim, POC East Rift Zone).
+    pos = {"UWD": (2.1, 4.75), "SDH": (2.3, 1.85), "POC": (8.3, 2.25)}
+    for code, (x, y) in pos.items():
+        st = d["stations"].get(code, {"ratio": None, "live": False})
+        if st.get("live") and st.get("ratio") is not None:
+            size = 120 + 22 * st["ratio"]
+            axm.scatter([x], [y], s=size, color=accent, edgecolor="#ffffff",
+                        linewidth=1.4, zorder=5)
+            axm.text(x, y - 1.05, f"{code} {st['ratio']:.1f}\u00d7", color=TEXT,
+                     fontsize=11.5, ha="center", weight="bold")
+        else:
+            axm.scatter([x], [y], s=150, color="#5a6572", edgecolor=MUTED,
+                        linewidth=1.0, zorder=5)
+            axm.text(x, y - 1.05, f"{code} \u2014", color=MUTED, fontsize=11.5,
+                     ha="center", weight="bold")
+    axm.set_title("SUMMIT MAP (SCHEMATIC)", color="#cfd8dc", fontsize=11.5,
+                  pad=4)
+
+    # ---- tremor strip -------------------------------------------------------
+    # Decorative synthetic jitter whose amplitude scales with the peak
+    # ratio; labeled with the ratio so the number, not the squiggle,
+    # carries the information. Never presented as seismic data.
+    axtrem = fig.add_axes([0.845, 0.235, 0.14, 0.115])
+    axtrem.set_xlim(0, 100)
+    axtrem.set_ylim(-1.5, 1.5)
+    axtrem.axis("off")
+    axtrem.set_facecolor(PANEL)
+    xs = np.arange(100)
+    wave = (np.sin((xs + tremor_scroll) * 0.55) * 0.45
+            + np.sin((xs + tremor_scroll * 1.7) * 1.31) * 0.3
+            + np.sin((xs * 3.7 + tremor_scroll * 2.3)) * 0.25)
+    amp = min(1.3, d["peak_ratio"] / 22.0) * tremor_gain
+    axtrem.plot(xs, wave * amp, color=accent, lw=2)
+    axtrem.axhline(0, color=SPINE, lw=1)
+    axtrem.set_title(f"TREMOR STRIP \u00b7 {d['peak_ratio']:.1f}\u00d7",
+                     color="#cfd8dc", fontsize=12.5, pad=3)
+
+    # ---- bottom: watch-lights + ticker -------------------------------------
+    # (Ellipse, not Circle: this axes is far wider than tall in pixels, so a
+    # data-space circle would render as a flat oval.)
+    axw = fig.add_axes([0.0, 0.078, 1.0, 0.10])
+    axw.set_xlim(0, 100)
+    axw.set_ylim(0, 10)
+    axw.axis("off")
+    ep_label = (f"EP {ep} WATCH-LIGHTS" if isinstance(ep, int)
+                else "EPISODE WATCH-LIGHTS")
+    axw.text(1.2, 8.8, ep_label,
+             color="#cfd8dc", fontsize=14.5, weight="bold", va="center")
+    for i, (key, label) in enumerate(WATCH_LABELS):
+        cx = 2.0 + i * 16.5
+        lit = d["watch"].get(key, 0)
+        face = accent if lit else "#232833"
+        edge = accent if lit else MUTED
+        axw.add_patch(Ellipse((cx, 4.0), 2.6, 4.6, facecolor=face,
+                              edgecolor=edge, lw=2))
+        axw.text(cx + 1.95, 4.0, label, color=TEXT if lit else MUTED,
+                 fontsize=11.8, va="center", weight="bold")
+    # Ticker: hidden entirely on the first run after wiring (no predecessor
+    # panel). The recovery segment is omitted when either side lacks the
+    # figure, rather than showing a made-up number.
+    p = d.get("prev")
+    if p:
+        axw.text(52.0, 8.8, "WHAT CHANGED \u00b7 SINCE " + str(p.get("time", "")).upper(),
+                 color="#cfd8dc", fontsize=14.5, weight="bold", va="center")
+        segs = [
+            f"V {float(p['v_net']):+.2f}\u2192{d['v_net']:+.2f}",
+            f"M {float(p['m_net']):.2f}\u2192{d['m_net']:.2f}",
+            f"TREMOR {float(p['peak_ratio']):.1f}\u00d7\u2192{d['peak_ratio']:.1f}\u00d7",
+        ]
+        if p.get("recovery_frac") is not None and frac_known:
+            segs.append(f"RECOVERY {float(p['recovery_frac']):.2f}\u2192{frac:.2f}")
+        axw.text(52.0, 4.0, "  \u00b7  ".join(segs), color=TEXT, fontsize=14,
+                 va="center")
+
+    # ---- footer: P-3 strip + disclaimer -------------------------------------
+    p3_strip = d.get("p3_strip")
+    if p3_strip:
+        fig.text(0.5, 0.045, p3_strip, ha="center", fontsize=13.5, color=MUTED,
+                 weight="bold")
+    fig.text(0.5, 0.014, DISCLAIMER, ha="center", fontsize=11.5, color=MUTED,
+             weight="bold")
+    return fig
+
+
+def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
+                    latest_time, p3_state, station_metrics, prev_panel, video_path):
+    # Render the animated render-v2 panel (RENDER_V2_FRAMES frames) from the
+    # bot's own values and assemble video_path with ffmpeg -- libx264,
+    # yuv420p, 1920x1080, the same output spec as the current bot. Raises on
+    # failure; the caller reports it. Frames and any fetched cam still live
+    # in a temp dir that is removed afterwards; only video_path persists.
+    import matplotlib.pyplot as plt
+
+    code, label = _split_state(state)
+    spend = _state_float(p3_state, "reference_spend_urad")
+    latest = _state_float(p3_state, "latest_reinflation_urad")
+    thresh = _state_float(p3_state, "threshold_fraction")
+    ep = p3_state.get("cycle_episode") if p3_state else None
+    status = str(p3_state.get("status")) if p3_state and p3_state.get("status") else None
+    stations = {}
+    for code_s in ("UWD", "SDH", "POC"):
+        ratio = (station_metrics or {}).get(code_s)
+        stations[code_s] = {"ratio": ratio, "live": ratio is not None}
+
+    times = list(pd.to_datetime(primary_df["timestamp_utc"]))
+    tilt = np.asarray(primary_df["tilt_urad"], dtype=float)
+    latest_disp = latest if latest is not None else 0.0
+
+    workdir = tempfile.mkdtemp(prefix="kilauea_v2_")
+    try:
+        cam_image, cam_name, cam_timestamp = fetch_crater_cam(workdir)
+        if cam_image:
+            print(f"[+] Crater cam: {cam_name} frame {cam_timestamp or 'timestamp unknown'}")
+        else:
+            print("[*] Crater cam unavailable; rendering labeled placeholder box.")
+        d = {
+            "state_code": code,
+            "state_label": label,
+            "v_net": v_net,
+            "m_net": m_net,
+            "peak_ratio": peak_ratio,
+            "spatial_summary": spatial_summary,
+            "latest_time": latest_time,
+            "p3_cycle_episode": ep,
+            "p3_spend_urad": spend,
+            "p3_threshold_fraction": thresh,
+            "p3_latest_urad": latest,
+            "p3_status": status,
+            "p3_strip": format_p3_strip(p3_state),
+            "stations": stations,
+            "watch": _watch_lights(p3_state),
+            "prev": prev_panel,
+            "cam_image": cam_image,
+            "cam_name": cam_name,
+            "cam_timestamp": cam_timestamp,
+        }
+        frames_dir = os.path.join(workdir, "frames")
+        os.makedirs(frames_dir, exist_ok=True)
+        for i in range(RENDER_V2_FRAMES):
+            t = i / (RENDER_V2_FRAMES - 1)
+            fig = draw_frame(
+                d, times, tilt,
+                trace_frac=ease(min(t / 0.55, 1.0)),
+                v_disp=v_net * ease(min(t / 0.30, 1.0)),
+                fill_disp=latest_disp * ease(min(max((t - 0.08) / 0.4, 0.0), 1.0)),
+                tremor_scroll=i * 2.2,
+                tremor_gain=ease(min(t / 0.2, 1.0)),
+                pulse=0.5 + 0.5 * math.sin(i * 0.45),
+            )
+            fig.savefig(os.path.join(frames_dir, f"f{i:04d}.png"),
+                        facecolor=BG)
+            plt.close(fig)
+
+        cmd = ["ffmpeg", "-y", "-framerate", str(RENDER_V2_FPS), "-i",
+               os.path.join(frames_dir, "f%04d.png"),
+               "-c:v", "libx264", "-pix_fmt", "yuv420p", "-vf",
+               "scale=1920:1080", video_path]
+        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL)
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+    print("[+] Alert video successfully rendered (render v2).")
+
+
+
+def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None):
     # Triggers on both macro surges AND precursor spike alerts
     active_triggers = ["State I-1", "State I-0", "State D-1", "State A", "State P-1", "State P-0"]
     if not any(k in state for k in active_triggers):
@@ -640,102 +1232,21 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         return "skipped (throttled ~3x/day for API quota)"
 
     try:
-        import matplotlib.pyplot as plt
-        import matplotlib.dates as mdates
-
-        # 1. Render Dashboard Image
-        fig, (ax1, ax2) = plt.subplots(
-            2, 1,
-            figsize=(12, 7),
-            gridspec_kw={"height_ratios": [1, 2]},   # <-- fixed
-            facecolor="#12151c",
-        )
-
-        # Header / Metrics Panel
-        ax1.set_facecolor("#1a1f2c")
-        ax1.axis("off")
-        header_text = f"KĪLAUEA GEODETIC & SEISMIC MONITOR (UTC: {latest_time})\n"
-        verdict_text = f"VERDICT: {state}\n"
-        metrics_text = (
-            f"Balance (V): {v_net:+.4f}   |   Momentum (M): {m_net:.4f}   |   "
-            f"Tremor: {peak_ratio:.1f}x Baseline\nDynamics: {spatial_summary}"
-        )
-
-        # Accent colors by alert severity
-        if "P-0" in state:
-            v_color = "#e040fb"  # Magenta / Fuchsia for Acute Precursor
-        elif "P-1" in state:
-            v_color = "#ffd700"  # Gold / Yellow for Precursor Warning
-        elif "I-1" in state:
-            v_color = "#ff5252"  # Red for Surge
-        else:
-            v_color = "#ffb74d"  # Orange for elevated/continuation
-
-        ax1.text(0.02, 0.75, header_text, color="#64b5f6", fontsize=13, weight="bold")
-        ax1.text(0.02, 0.45, verdict_text, color=v_color, fontsize=14, weight="bold")
-        ax1.text(0.02, 0.12, metrics_text, color="#eceff1", fontsize=11)
-
-        # 2. Tilt Curve Plot
-        ax2.set_facecolor("#1a1f2c")
-        ax2.plot(
-            primary_df["timestamp_utc"],
-            primary_df["tilt_urad"],
-            color="#00e676",
-            lw=2.5,
-            label="UWD Tilt (µrad)",
-        )
-        ax2.set_title(
-            "Uēkahuna (UWD) Northwest Summit Rim - 48-Hour Tilt Trajectory",
-            color="#cfd8dc",
-            fontsize=11,
-            pad=8,
-        )
-        ax2.tick_params(colors="#90a4ae")
-        ax2.grid(True, linestyle="--", alpha=0.3, color="#455a64")
-        ax2.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
-        for spine in ax2.spines.values():
-            spine.set_color("#37474f")
-        ax2.set_ylabel("Ground Tilt (µrad)", color="#cfd8dc")
-
-        # P-3 strip along the footer (only when the state file loaded;
-        # absent state leaves the panel exactly as before)
-        p3_strip = format_p3_strip(load_p3_state())
-        if p3_strip:
-            fig.text(
-                0.5, 0.045,
-                p3_strip,
-                ha="center",
-                fontsize=9,
-                color="#90a4ae",
-                weight="bold",
-            )
-
-        # Disclaimer banner across bottom
-        fig.text(
-            0.5, 0.01,
-            "EXPERIMENTAL COMPUTATIONAL MODEL (BNBI) — NOT OFFICIAL HAZARD DATA. SOURCE: USGS HVO",
-            ha="center",
-            fontsize=8,
-            color="#90a4ae",
-            weight="bold",
-        )
-
-        plt.tight_layout()
-        img_path = "dashboard_frame.png"
+        p3_state = load_p3_state()
+        prev_panel = load_last_panel()
         video_path = "kilauea_alert.mp4"
-        plt.savefig(img_path, dpi=150, facecolor=fig.get_facecolor(), bbox_inches="tight")
-        plt.close()
+        render_v2_video(primary_df, state, v_net, m_net, peak_ratio,
+                        spatial_summary, latest_time, p3_state,
+                        station_metrics or {}, prev_panel, video_path)
 
-        # Convert Image to 15-second MP4 Video using pre-installed ffmpeg
-        cmd = [
-            "ffmpeg", "-y", "-loop", "1", "-i", img_path,
-            "-c:v", "libx264", "-t", "15", "-pix_fmt", "yuv420p",
-            "-vf", "scale=1920:1080", video_path,
-        ]
-        subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        print("[+] Alert video successfully rendered.")
+        # Gap 1: persist this panel so the next run's ticker can show what
+        # changed. Written after a successful render, before upload, so a
+        # failed upload never loses the panel -- and a failed render never
+        # records a panel that was never posted.
+        save_last_panel(latest_time, v_net, m_net, peak_ratio,
+                        _recovery_frac(p3_state))
 
-        # Trigger YouTube Upload
+        # Trigger YouTube Upload (unchanged)
         from upload_youtube import upload_alert_video
         url = upload_alert_video(video_path, state, v_net, m_net, peak_ratio, latest_time)
         if url:
