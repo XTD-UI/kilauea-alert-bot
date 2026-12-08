@@ -45,22 +45,28 @@ jobs:
       # The bot leaves its dump as uwd_series_dump.csv (never committed);
       # tilt_archive.py appends only new timestamps to
       # data/tilt_series_runner.csv, and only that file is committed.
+      # The render-v2 "what changed" ticker memory (data/last_panel.json,
+      # written by the bot when it renders a panel) is committed by this
+      # same step when it exists and changed, so the next run can read it.
       - name: Archive UWD tilt series (P-3 pantry)
         if: always()
         continue-on-error: true
         run: |
           python tilt_archive.py
-          if [ ! -f data/tilt_series_runner.csv ]; then
-            echo "No archive CSV produced (no live UWD scrape this run); nothing to commit."
-            exit 0
-          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/tilt_series_runner.csv
-          if git diff --cached --quiet; then
-            echo "No new tilt points archived; nothing to commit."
+          if [ -f data/tilt_series_runner.csv ]; then
+            git add data/tilt_series_runner.csv
           else
-            git commit -m "Archive UWD tilt series (P-3 pantry)"
+            echo "No archive CSV produced (no live UWD scrape this run)."
+          fi
+          if [ -f data/last_panel.json ]; then
+            git add data/last_panel.json
+          fi
+          if git diff --cached --quiet; then
+            echo "Nothing new to commit."
+          else
+            git commit -m "Archive UWD tilt series (P-3 pantry) + last panel memory"
             git pull --rebase origin main
             git push origin HEAD:main
           fi
