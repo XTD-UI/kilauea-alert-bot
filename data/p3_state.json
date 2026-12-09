@@ -6,7 +6,7 @@
   "threshold_urad": 16.0,
   "latest_reinflation_urad": 16.5,
   "reinflation_asof": "2026-12-08",
-  "status": "RECHARGING",
+  "status": "OVERFLOWS",
   "detection_time_utc": null,
-  "updated_utc": "2026-12-08T20:06:41Z"
+  "updated_utc": "2026-12-09T02:07:30Z"
 }
