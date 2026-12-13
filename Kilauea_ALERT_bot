@@ -72,7 +72,7 @@ def load_p3_state():
             if os.path.exists(path):
                 with open(path, "r", encoding="utf-8") as fh:
                     state = json.load(fh)
-                if isinstance(state, dict) and state.get("version") == 1:
+                if isinstance(state, dict) and state.get("version") in (1, 2):
                     return state
                 return None
         return None
@@ -137,6 +137,128 @@ def format_benchmark_segment(state):
     except Exception:
         pass
     return segment
+
+
+# Human-first header (Phase 1, Tod's ruling 2026-12-13; wording as
+# previewed and approved). Plain words first -- is it erupting, what
+# episode, what alert, how full is the mountain -- before any V or M.
+# Built only from data/p3_state.json fields written by the HVO capture
+# job from HVO-published text. Optional schema-v2 fields: alert_level,
+# alert_color, overflow_status (none/intermittent/continuous/
+# fountaining), overflow_since, forecast_window, hvo_asof_utc,
+# onset_hvo_stated_utc. Every clause degrades independently when its
+# field is absent -- with today's v1 state file the header still
+# renders from episode + recovery alone. The forecast is always
+# attributed to HVO; this is never a Runner prediction, and no onset
+# language appears before HVO announces onset. Display text only; it
+# feeds no operator, threshold, vote or P-3 logic.
+def _header_date_label(value):
+    # "2026-12-08" / ISO datetime -> "Dec 8"; anything else passes through.
+    try:
+        text = str(value).strip()
+        for fmt in ("%Y-%m-%d", "%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z"):
+            try:
+                return datetime.strptime(text, fmt).strftime("%b %-d")
+            except ValueError:
+                continue
+        return text
+    except Exception:
+        return str(value)
+
+
+def _header_onset_label(value):
+    # HVO-stated onset (UTC ISO) -> "Dec 13, 7:40 AM HST" (UTC-10).
+    try:
+        from datetime import timedelta
+        text = str(value).strip()
+        dt = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ")
+        dt = dt.replace(tzinfo=timezone.utc) - timedelta(hours=10)
+        return dt.strftime("%b %-d, %-I:%M %p HST")
+    except Exception:
+        return str(value)
+
+
+def _header_clauses(state):
+    # Returns (first_clause, [remaining clauses]) or None.
+    try:
+        if not state:
+            return None
+        ep = state.get("cycle_episode")
+        if ep is None:
+            return None
+        overflow = str(state.get("overflow_status") or "").strip().lower()
+        onset = state.get("onset_hvo_stated_utc")
+        if overflow == "fountaining" or onset:
+            first = f"Episode {ep} fountaining"
+            if onset:
+                first += f" \u2014 onset {_header_onset_label(onset)}"
+        elif overflow == "none":
+            first = "K\u012blauea quiet"
+            ended = state.get("prev_episode_ended")
+            if ended and isinstance(ep, int) and ep >= 2:
+                first += f" \u2014 Episode {ep - 1} ended {_header_date_label(ended)}"
+            else:
+                first += f" \u2014 Episode {ep} pending"
+        else:
+            first = f"Episode {ep} pending"
+        clauses = []
+        if overflow in ("intermittent", "continuous"):
+            since = state.get("overflow_since")
+            if since:
+                clauses.append(
+                    f"Precursory overflows since {_header_date_label(since)}")
+            else:
+                clauses.append(f"Precursory overflows ({overflow})")
+        alert_level = state.get("alert_level")
+        alert_color = state.get("alert_color")
+        if alert_level and alert_color:
+            clauses.append(f"Alert {alert_level} / {alert_color}")
+        elif alert_level or alert_color:
+            clauses.append(f"Alert {alert_level or alert_color}")
+        try:
+            latest = state.get("latest_reinflation_urad")
+            spend = state.get("reference_spend_urad")
+            if latest is not None and spend:
+                latest = float(latest)
+                spend = float(spend)
+                pct = round(100.0 * latest / spend) if spend else 0
+                clauses.append(
+                    f"Recovery {latest:.1f} of {spend:.0f} \u00b5rad ({pct}%)")
+        except Exception:
+            pass
+        forecast = state.get("forecast_window")
+        if forecast:
+            clauses.append(f"HVO forecast {forecast}")
+        return first, clauses
+    except Exception:
+        return None
+
+
+def format_human_header(state):
+    # One-line form: Discord card top line.
+    built = _header_clauses(state)
+    if not built:
+        return None
+    first, clauses = built
+    if clauses:
+        sep = " \u00b7 " if " \u2014 " in first else " \u2014 "
+        return first + sep + " \u00b7 ".join(clauses)
+    return first
+
+
+def format_human_header_lines(state):
+    # Panel form: big first clause, then clause groups on their own
+    # lines. Empty list when there is nothing truthful to show.
+    built = _header_clauses(state)
+    if not built:
+        return []
+    first, clauses = built
+    lines = [first]
+    if clauses:
+        lines.append(" \u00b7 ".join(clauses[:2]))
+    if len(clauses) > 2:
+        lines.append(" \u00b7 ".join(clauses[2:]))
+    return lines
 
 # Pulls securely from GitHub Secrets
 DISCORD_WEBHOOK_URL = os.environ.get("DISCORD_WEBHOOK_URL")
@@ -331,6 +453,7 @@ def run_check():
     # The same loaded state also feeds the readout's benchmark segment.
     p3_state = load_p3_state()
     p3_strip = format_p3_strip(p3_state)
+    human_header = format_human_header(p3_state)
     benchmark_segment = format_benchmark_segment(p3_state)
 
     # 1. Gather Telemetry across the Tri-Station Network
@@ -577,7 +700,9 @@ def run_check():
                                          spatial_summary, latest_sensor_time,
                                          station_metrics={c: m["ratio"] for c, m in station_metrics.items()})
 
+    header_block = f"\U0001f30b **{human_header}**\n" if human_header else ""
     alert_msg = (
+        f"{header_block}"
         f"{status_emoji} **AUTOMATED KĪLAUEA TRI-MODALITY BNBI + INSAR MONITOR"
         f" ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
         f"```text\n"
@@ -858,8 +983,23 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, tremor_scroll,
     fig.patch.set_edgecolor(accent)
     fig.patch.set_linewidth(4)
 
+    # ---- human-first header band (Phase 1) --------------------------------
+    # Plain words before any instrument readout. Absent header lines
+    # (no P-3 state) leave the band empty; nothing is invented.
+    header_lines = d.get("human_header_lines") or []
+    if header_lines:
+        axhh = fig.add_axes([0.0, 0.92, 1.0, 0.075])
+        axhh.set_xlim(0, 100)
+        axhh.set_ylim(0, 10)
+        axhh.axis("off")
+        axhh.text(1.2, 7.0, header_lines[0], color=TEXT, fontsize=21,
+                  weight="bold", va="center")
+        if len(header_lines) > 1:
+            axhh.text(1.2, 2.4, "  \u00b7  ".join(header_lines[1:]),
+                      color=MUTED, fontsize=14.5, va="center")
+
     # ---- header -----------------------------------------------------------
-    axh = fig.add_axes([0.0, 0.815, 1.0, 0.175])
+    axh = fig.add_axes([0.0, 0.775, 1.0, 0.145])
     axh.set_xlim(0, 100)
     axh.set_ylim(0, 10)
     axh.axis("off")
@@ -1169,6 +1309,7 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "p3_latest_urad": latest,
             "p3_status": status,
             "p3_strip": format_p3_strip(p3_state),
+            "human_header_lines": format_human_header_lines(p3_state),
             "stations": stations,
             "watch": _watch_lights(p3_state),
             "prev": prev_panel,
