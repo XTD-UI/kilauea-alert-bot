@@ -8,7 +8,7 @@ import pandas as pd
 import requests
 
 # Auto-install missing dependencies on the GitHub Actions runner
-for pkg in ["pillow", "matplotlib", "google-api-python-client", "google-auth-oauthlib", "obspy"]:
+for pkg in ["pillow", "matplotlib", "google-api-python-client", "google-auth-oauthlib", "obspy", "netCDF4"]:
     try:
         if pkg == "pillow":
             import PIL
@@ -20,6 +20,8 @@ for pkg in ["pillow", "matplotlib", "google-api-python-client", "google-auth-oau
             import google_auth_oauthlib
         elif pkg == "obspy":
             import obspy
+        elif pkg == "netCDF4":
+            import netCDF4
     except ImportError:
         subprocess.check_call([sys.executable, "-m", "pip", "install", pkg])
 
@@ -299,6 +301,103 @@ STALE_THERMAL_MINUTES = 1440  # VIIRS pass cadence
 ELEVATED_RATIO = 2.2          # network-vote elevation floor (universal alert floor)
 
 
+# ---------------------------------------------------------------------------
+# GOES thermal witness (Step 1, 2026-12-14) -- display only.
+#
+# Latest GOES-18 ABI L2 Fire/Hot Spot Characterization (FDCF) scan from
+# NOAA's anonymous AWS bucket, read in a 9x9 window around the Halemaumau
+# summit pixel (fixed grid ix=1789, iy=1681, bench-verified 2026-12-14).
+# Fire-pixel count + window power sum carry the dynamic range; per-pixel
+# Power saturates near ~2,121 MW during fountaining, so it is a floor,
+# never a magnitude claim. This cell is a labeled witness only: it never
+# votes, never enters the state engine, thresholds, or P-3 logic, and a
+# failed fetch renders an honest "unavailable" instead of blocking a post.
+GOES_SUMMIT_IX = 1789
+GOES_SUMMIT_IY = 1681
+GOES_FIRE_MASKS = (10, 11, 12, 13, 14, 15, 30, 31, 32, 33, 34, 35)
+GOES_STALE_MINUTES = 30
+
+
+def fetch_goes_thermal(now=None):
+    # Returns dict {scan_time, age_min, fire_px, power_sum_mw, center_temp_k}
+    # or None on any failure. Never raises.
+    try:
+        import re
+        from datetime import timedelta
+        import netCDF4
+        now = now or datetime.now(timezone.utc)
+        keys = []
+        for back in (0, 1):
+            t = now - timedelta(hours=back)
+            prefix = "ABI-L2-FDCF/%04d/%03d/%02d/" % (
+                t.year, t.timetuple().tm_yday, t.hour)
+            r = requests.get("https://noaa-goes18.s3.amazonaws.com/",
+                             params={"list-type": "2", "prefix": prefix},
+                             timeout=15)
+            r.raise_for_status()
+            keys += re.findall(r"<Key>([^<]+)</Key>", r.text)
+        if not keys:
+            return None
+        key = sorted(keys)[-1]
+        m = re.search(r"_s(\d{4})(\d{3})(\d{2})(\d{2})(\d{2})", key)
+        if not m:
+            return None
+        from datetime import timedelta as _td
+        scan_time = (datetime(int(m.group(1)), 1, 1, tzinfo=timezone.utc)
+                     + _td(days=int(m.group(2)) - 1, hours=int(m.group(3)),
+                           minutes=int(m.group(4)), seconds=int(m.group(5))))
+        r = requests.get("https://noaa-goes18.s3.amazonaws.com/" + key,
+                         timeout=30)
+        r.raise_for_status()
+        ds = netCDF4.Dataset("goes_fdcf", memory=r.content)
+        try:
+            iy, ix = GOES_SUMMIT_IY, GOES_SUMMIT_IX
+            mask = np.ma.filled(
+                ds.variables["Mask"][iy - 4:iy + 5, ix - 4:ix + 5].astype(float),
+                np.nan)
+            power = np.ma.filled(
+                ds.variables["Power"][iy - 4:iy + 5, ix - 4:ix + 5].astype(float),
+                np.nan)
+            center_temp = ds.variables["Temp"][iy, ix]
+            center_temp_k = (float(center_temp)
+                             if np.ma.is_masked(center_temp) is False
+                             and np.isfinite(float(center_temp)) else None)
+        finally:
+            ds.close()
+        fire_px = int(np.isin(mask, GOES_FIRE_MASKS).sum())
+        power_sum = float(np.nansum(power)) if np.isfinite(power).any() else 0.0
+        return {
+            "scan_time": scan_time,
+            "age_min": max(0.0, (now - scan_time).total_seconds() / 60.0),
+            "fire_px": fire_px,
+            "power_sum_mw": power_sum,
+            "center_temp_k": center_temp_k,
+        }
+    except Exception as e:
+        print(f"[!] GOES thermal witness unavailable: {e}")
+        return None
+
+
+def format_goes_witness(goes, panel=False):
+    # One labeled witness line. Unavailable is stated, never hidden;
+    # stale scans (>30 min) are tagged, never silently current.
+    if not goes:
+        return ("GOES THERMAL WITNESS: unavailable (fetch failed)"
+                if panel else
+                "unavailable (fetch failed) [witness only, not voting]")
+    center = (f"{goes['center_temp_k']:.0f} K"
+              if goes.get("center_temp_k") is not None else "--")
+    stale = " STALE" if goes["age_min"] > GOES_STALE_MINUTES else ""
+    scan = goes["scan_time"].strftime("%H:%M UTC")
+    if panel:
+        return (f"GOES THERMAL WITNESS: {goes['fire_px']} fire px, "
+                f"sum {goes['power_sum_mw']:,.0f} MW, center {center}, "
+                f"scan {scan} ({goes['age_min']:.0f}m old){stale}")
+    return (f"{goes['fire_px']} fire px | sum {goes['power_sum_mw']:,.0f} MW | "
+            f"center {center} | scan {scan} ({goes['age_min']:.0f}m old){stale} "
+            f"[witness only, not voting]")
+
+
 def send_discord_alert(webhook_url, message):
     if not webhook_url:
         print("[!] DISCORD_WEBHOOK_URL secret not set. Skipping Discord dispatch.")
@@ -455,6 +554,11 @@ def run_check():
     p3_strip = format_p3_strip(p3_state)
     human_header = format_human_header(p3_state)
     benchmark_segment = format_benchmark_segment(p3_state)
+    # GOES thermal witness: display only, fetched once per run; None on
+    # failure renders "unavailable" and never blocks the posts below.
+    goes_witness = fetch_goes_thermal(now)
+    goes_line = format_goes_witness(goes_witness)
+    goes_panel_line = format_goes_witness(goes_witness, panel=True)
 
     # 1. Gather Telemetry across the Tri-Station Network
     station_metrics = {}
@@ -698,7 +802,8 @@ def run_check():
     # Video first: the Discord post reports the YouTube upload status below
     yt_status = generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio,
                                          spatial_summary, latest_sensor_time,
-                                         station_metrics={c: m["ratio"] for c, m in station_metrics.items()})
+                                         station_metrics={c: m["ratio"] for c, m in station_metrics.items()},
+                                         goes_line=goes_panel_line)
 
     header_block = f"\U0001f30b **{human_header}**\n" if human_header else ""
     alert_msg = (
@@ -720,6 +825,7 @@ def run_check():
         f"{breakdown_str}\n"
         f"InSAR Pairing        : {insar_status}{insar_metrics_text}\n"
         f"Feed Health          : {feed_health}\n"
+        f"GOES Thermal Witness : {goes_line}\n"
         f"Active Modalities    : {n_live}/3 (tilt/seismic/thermal)\n"
         f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"YouTube              : {yt_status}\n"
@@ -782,19 +888,21 @@ def run_check():
 #
 # Output spec is unchanged: 1920x1080 MP4 via ffmpeg (libx264, yuv420p),
 # same video_path ("kilauea_alert.mp4") and the same YouTube upload call.
-# The only change is the frame content: 288 frames (24 fps x 12 s)
-# instead of one frame looped for 15 s. If the added job time ever
-# pinches, RENDER_V2_FPS / RENDER_V2_SECONDS drop to 18 x 10 (180 frames)
-# with no layout change.
+# Panel slowdown (Tod, 2026-12-14): 60 s readable reading at 8 fps
+# (480 frames), replacing the 12 s / 24 fps flash. Animation phases are
+# timed in seconds in render_v2_video(): header/lamps/GOES line held
+# throughout, trace draws 3-38 s, metrics settle by ~30 s, final panel
+# held still to 60 s. 8 fps keeps render/file size sane on Actions
+# (1.7x the old frame count for 5x the duration; 12 fps bench-rendered too slow).
 # ---------------------------------------------------------------------------
 import json
 import math
 import shutil
 import tempfile
 
-RENDER_V2_FPS = 24
-RENDER_V2_SECONDS = 12
-RENDER_V2_FRAMES = RENDER_V2_FPS * RENDER_V2_SECONDS  # 288
+RENDER_V2_FPS = 8
+RENDER_V2_SECONDS = 60
+RENDER_V2_FRAMES = RENDER_V2_FPS * RENDER_V2_SECONDS  # 480
 
 # Crater-cam endpoints (BUILD-NOTES.md Gap 4). K2cam first, then KWcam,
 # then V1cam. USGS imagery is public domain.
@@ -1237,6 +1345,10 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, tremor_scroll,
                               edgecolor=edge, lw=2))
         axw.text(cx + 1.95, 4.0, label, color=TEXT if lit else MUTED,
                  fontsize=11.8, va="center", weight="bold")
+    # GOES thermal witness line (display only; absent line = old panel).
+    if d.get("goes_line"):
+        axw.text(52.0, 0.9, d["goes_line"], color=MUTED, fontsize=12,
+                 va="center")
     # Ticker: hidden entirely on the first run after wiring (no predecessor
     # panel). The recovery segment is omitted when either side lacks the
     # figure, rather than showing a made-up number.
@@ -1265,7 +1377,8 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, tremor_scroll,
 
 
 def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
-                    latest_time, p3_state, station_metrics, prev_panel, video_path):
+                    latest_time, p3_state, station_metrics, prev_panel, video_path,
+                    goes_line=None):
     # Render the animated render-v2 panel (RENDER_V2_FRAMES frames) from the
     # bot's own values and assemble video_path with ffmpeg -- libx264,
     # yuv420p, 1920x1080, the same output spec as the current bot. Raises on
@@ -1316,19 +1429,25 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "cam_image": cam_image,
             "cam_name": cam_name,
             "cam_timestamp": cam_timestamp,
+            "goes_line": goes_line,
         }
         frames_dir = os.path.join(workdir, "frames")
         os.makedirs(frames_dir, exist_ok=True)
         for i in range(RENDER_V2_FRAMES):
-            t = i / (RENDER_V2_FRAMES - 1)
+            # 60 s readable pacing, phases in seconds: 0-3 s header
+            # hold, trace draws 3-38 s, V settles 2-18 s, recovery
+            # fill 5-30 s, tremor fades in 0-8 s and scrolls slowly,
+            # final panel held still 38-60 s. Header, watch-lamps and
+            # GOES line are drawn every frame (held, never animated).
+            sec = i / RENDER_V2_FPS
             fig = draw_frame(
                 d, times, tilt,
-                trace_frac=ease(min(t / 0.55, 1.0)),
-                v_disp=v_net * ease(min(t / 0.30, 1.0)),
-                fill_disp=latest_disp * ease(min(max((t - 0.08) / 0.4, 0.0), 1.0)),
-                tremor_scroll=i * 2.2,
-                tremor_gain=ease(min(t / 0.2, 1.0)),
-                pulse=0.5 + 0.5 * math.sin(i * 0.45),
+                trace_frac=ease(min(max((sec - 3.0) / 35.0, 0.0), 1.0)),
+                v_disp=v_net * ease(min(max((sec - 2.0) / 16.0, 0.0), 1.0)),
+                fill_disp=latest_disp * ease(min(max((sec - 5.0) / 25.0, 0.0), 1.0)),
+                tremor_scroll=sec * 10.8,
+                tremor_gain=ease(min(sec / 8.0, 1.0)),
+                pulse=0.5 + 0.5 * math.sin(sec * 2.16),
             )
             fig.savefig(os.path.join(frames_dir, f"f{i:04d}.png"),
                         facecolor=BG)
@@ -1346,7 +1465,7 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
 
 
 
-def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None):
+def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None):
     # Triggers on both macro surges AND precursor spike alerts
     active_triggers = ["State I-1", "State I-0", "State D-1", "State A", "State P-1", "State P-0"]
     if not any(k in state for k in active_triggers):
@@ -1378,7 +1497,8 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         video_path = "kilauea_alert.mp4"
         render_v2_video(primary_df, state, v_net, m_net, peak_ratio,
                         spatial_summary, latest_time, p3_state,
-                        station_metrics or {}, prev_panel, video_path)
+                        station_metrics or {}, prev_panel, video_path,
+                        goes_line=goes_line)
 
         # Gap 1: persist this panel so the next run's ticker can show what
         # changed. Written after a successful render, before upload, so a
