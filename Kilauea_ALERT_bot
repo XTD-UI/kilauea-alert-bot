@@ -972,13 +972,23 @@ def load_last_panel():
         return None
 
 
-def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac):
+def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac,
+                    upload_bookkeeping=None):
     # Gap 1 (write side): persist this panel at the end of a successful
     # video render. Never raises -- a failed write only costs the next
     # run's ticker line, never the panel or the upload.
+    # upload_bookkeeping (recharge videos, Tod 2026-12-16): optional
+    # dict merged into the same file -- upload_date, uploads_today,
+    # baseline_video_date, baseline_videos_today,
+    # baseline_last_upload_utc -- so the twice-daily baseline dedupe
+    # and the daily upload cap survive between runs via the workflow's
+    # existing last_panel commit. No new state file. Old readers
+    # ignore the keys.
     try:
         payload = {"time": time_str, "v_net": v_net, "m_net": m_net,
                    "peak_ratio": peak_ratio, "recovery_frac": recovery_frac}
+        if isinstance(upload_bookkeeping, dict):
+            payload.update(upload_bookkeeping)
         path = _last_panel_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
@@ -1465,35 +1475,134 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
 
 
 
-def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None):
-    # Triggers on both macro surges AND precursor spike alerts
-    active_triggers = ["State I-1", "State I-0", "State D-1", "State A", "State P-1", "State P-0"]
-    if not any(k in state for k in active_triggers):
-        print("[*] Baseline state detected. Skipping YouTube upload to conserve quota.")
-        return "skipped (baseline state)"
+# Twice-daily recharge panel videos (Tod's ruling, 2026-12-16: two
+# reads a day, morning/evening rhythm; HVO's figure is daily but tilt,
+# GOES thermal and tremor move all day). The old gate
+# skipped baseline State B entirely and throttled active states to
+# windows around 00/12 UTC, citing the retired quota math (10,000
+# units/day, ~1,600 per upload). Current facts: uploads draw 1 unit
+# from their own bucket, 100 uploads/day by default (Google moved
+# videos.insert there 2026-06-01) -- length and a daily recharge
+# readings cost nothing against any binding limit. New behavior:
+#   * Baseline/recharging (State B): up to TWO panel videos per UTC
+#     day, spaced at least 8 hours apart -- first baseline run of the
+#     day (any hour, so scheduler jitter cannot silently eat the day),
+#     then the first baseline run >=8h after it. Later runs skip.
+#   * Active states: unchanged -- post per run inside the existing
+#     +/-4h windows around 00/12 UTC.
+#   * Runaway cap: max 8 uploads per UTC day total, both kinds.
+# Dedupe/cap bookkeeping rides in data/last_panel.json (already
+# committed by the workflow archive step): upload_date, uploads_today,
+# baseline_video_date, baseline_videos_today,
+# baseline_last_upload_utc. Counters advance ONLY after a successful
+# upload, so a failed upload retries next run instead of eating the
+# day. If the archive commit ever fails, a duplicate is possible --
+# visible, not silent. No P-3/state/vote/threshold/header/GOES change.
+ACTIVE_TRIGGERS = ["State I-1", "State I-0", "State D-1", "State A",
+                   "State P-1", "State P-0"]
+UPLOAD_WINDOW_HOURS_UTC = (20, 21, 22, 23, 0, 1, 2, 3, 4,
+                           8, 9, 10, 11, 12, 13, 14, 15, 16)
+MAX_UPLOADS_PER_DAY = 8
+MAX_BASELINE_VIDEOS_PER_DAY = 2
+BASELINE_MIN_GAP_HOURS = 8
 
-    # Throttle to ~3 uploads/day around the 00 and 12 UTC slots: YouTube
-    # Data API quota is 10,000 units/day and each upload costs ~1,600.
-    # Unthrottled State A would attempt 8/day and burn the quota by
-    # mid-afternoon. GitHub's scheduler, though, starts runs with heavy
-    # jitter, so an exact-hour gate silently skips nearly every slot.
-    # The gate is therefore a window. It was +/-2h until 2026-12-07, when
-    # the run record (Dec 4-7) showed the scheduler actually delivering
-    # ~3 runs/day in clusters near 02, 12 and 20 UTC -- the 20 UTC cluster
-    # fell outside both +/-2h windows, so only ~2 of 3 runs could post.
-    # Widened to +/-4h (Tod's ruling, 2026-12-07): all three observed
-    # clusters are in-window, so the typical case is one attempt per run,
-    # ~3/day = ~4,800 units; a 5-attempt day is ~8,000, still under quota.
-    # The gate itself stays: a full 8-run delivery day unthrottled would
-    # still burn the quota by mid-afternoon.
-    now_hour = datetime.now(timezone.utc).hour
-    if now_hour not in (20, 21, 22, 23, 0, 1, 2, 3, 4, 8, 9, 10, 11, 12, 13, 14, 15, 16):
-        print(f"[*] YouTube throttle: upload windows around 00/12 UTC (now {now_hour:02d} UTC). Skipping.")
-        return "skipped (throttled ~3x/day for API quota)"
+
+def _upload_bookkeeping(prev_panel, today):
+    # (uploads_today, baseline_video_date, baseline_videos_today,
+    # baseline_last_upload_utc) from last_panel, honest defaults when
+    # absent/malformed/stale-dated. A baseline_video_date of today with
+    # no count (daily-version bookkeeping) counts as one posted.
+    prev = prev_panel if isinstance(prev_panel, dict) else {}
+    uploads = prev.get("uploads_today") if prev.get("upload_date") == today else 0
+    try:
+        uploads = max(0, int(uploads))
+    except Exception:
+        uploads = 0
+    baseline_date = prev.get("baseline_video_date")
+    if baseline_date == today:
+        try:
+            baseline_count = max(0, int(prev.get("baseline_videos_today")))
+        except Exception:
+            baseline_count = 1
+    else:
+        baseline_count = 0
+    baseline_last = None
+    try:
+        raw = prev.get("baseline_last_upload_utc")
+        if baseline_date == today and raw:
+            baseline_last = datetime.fromisoformat(
+                str(raw).replace("Z", "+00:00"))
+            if baseline_last.tzinfo is None:
+                baseline_last = baseline_last.replace(tzinfo=timezone.utc)
+    except Exception:
+        baseline_last = None
+    return uploads, baseline_date, baseline_count, baseline_last
+
+
+def upload_gate(state, prev_panel, now_utc):
+    # Pure gate, unit-tested synthetic. Returns (allowed, kind, reason);
+    # kind is "active" or "baseline".
+    today = now_utc.strftime("%Y-%m-%d")
+    (uploads_today, baseline_date,
+     baseline_count, baseline_last) = _upload_bookkeeping(prev_panel, today)
+    if uploads_today >= MAX_UPLOADS_PER_DAY:
+        return False, None, f"daily cap {MAX_UPLOADS_PER_DAY} reached"
+    if any(k in state for k in ACTIVE_TRIGGERS):
+        if now_utc.hour not in UPLOAD_WINDOW_HOURS_UTC:
+            return False, "active", "outside 00/12 UTC upload windows"
+        return True, "active", "active state in upload window"
+    if baseline_count >= MAX_BASELINE_VIDEOS_PER_DAY:
+        return (False, "baseline",
+                "both recharge reads already posted today")
+    if baseline_count == 1:
+        if baseline_last is None:
+            return (False, "baseline",
+                    "second recharge read spacing unverifiable "
+                    "(no last-upload time recorded)")
+        gap_hours = (now_utc - baseline_last).total_seconds() / 3600.0
+        if gap_hours < BASELINE_MIN_GAP_HOURS:
+            return (False, "baseline",
+                    f"second recharge read waits for "
+                    f"{BASELINE_MIN_GAP_HOURS}h spacing "
+                    f"({gap_hours:.1f}h since first)")
+        return (True, "baseline",
+                "second recharge read of the day "
+                f"({gap_hours:.1f}h after first)")
+    return True, "baseline", "first recharge read of the day"
+
+
+def _recharge_display_state(p3_state, read_number=None):
+    # Honest title/state wording for a recharge video, built
+    # only from p3_state figures HVO published. Degrades clause by
+    # clause; never invents an episode or a recovery number.
+    label = "State B Recharge"
+    try:
+        if p3_state:
+            ep = p3_state.get("cycle_episode")
+            if isinstance(ep, int):
+                label += f" \u2014 Ep {ep} gathering" if read_number not in (1, 2) else f" \u2014 Ep {ep}"
+            latest = p3_state.get("latest_reinflation_urad")
+            spend = p3_state.get("reference_spend_urad")
+            if latest is not None and spend:
+                label += f" ({float(latest):.1f}/{float(spend):.1f} \u00b5rad)"
+    except Exception:
+        pass
+    if read_number in (1, 2):
+        label += f" \u00b7 read {read_number}/2"
+    return label
+
+
+def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None):
+    now_utc = datetime.now(timezone.utc)
+    today = now_utc.strftime("%Y-%m-%d")
+    prev_panel = load_last_panel()
+    allowed, kind, reason = upload_gate(state, prev_panel, now_utc)
+    if not allowed:
+        print(f"[*] YouTube upload skipped: {reason} (now {now_utc:%H:%M} UTC).")
+        return f"skipped ({reason})"
 
     try:
         p3_state = load_p3_state()
-        prev_panel = load_last_panel()
         video_path = "kilauea_alert.mp4"
         render_v2_video(primary_df, state, v_net, m_net, peak_ratio,
                         spatial_summary, latest_time, p3_state,
@@ -1503,21 +1612,45 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         # Gap 1: persist this panel so the next run's ticker can show what
         # changed. Written after a successful render, before upload, so a
         # failed upload never loses the panel -- and a failed render never
-        # records a panel that was never posted.
+        # records a panel that was never posted. Bookkeeping carried
+        # forward unchanged here; it advances only after upload success.
+        (uploads_today, baseline_date,
+         baseline_count, baseline_last) = _upload_bookkeeping(
+             prev_panel, today)
+        bookkeeping = {"upload_date": today, "uploads_today": uploads_today,
+                       "baseline_video_date": baseline_date,
+                       "baseline_videos_today": baseline_count,
+                       "baseline_last_upload_utc": (
+                           baseline_last.strftime("%Y-%m-%dT%H:%M:%SZ")
+                           if baseline_last else None)}
         save_last_panel(latest_time, v_net, m_net, peak_ratio,
-                        _recovery_frac(p3_state))
+                        _recovery_frac(p3_state),
+                        upload_bookkeeping=bookkeeping)
 
-        # Trigger YouTube Upload (unchanged)
+        # Trigger YouTube Upload. Baseline posts carry the honest
+        # recharge wording as their state label (title + description);
+        # the panel itself rendered with the true State B verdict.
         from upload_youtube import upload_alert_video
-        url = upload_alert_video(video_path, state, v_net, m_net, peak_ratio, latest_time)
+        upload_state = (_recharge_display_state(
+                            p3_state, read_number=baseline_count + 1)
+                        if kind == "baseline" else state)
+        url = upload_alert_video(video_path, upload_state, v_net, m_net, peak_ratio, latest_time)
         if url:
+            bookkeeping["uploads_today"] = uploads_today + 1
+            if kind == "baseline":
+                bookkeeping["baseline_video_date"] = today
+                bookkeeping["baseline_videos_today"] = baseline_count + 1
+                bookkeeping["baseline_last_upload_utc"] = (
+                    now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"))
+            save_last_panel(latest_time, v_net, m_net, peak_ratio,
+                            _recovery_frac(p3_state),
+                            upload_bookkeeping=bookkeeping)
             return f"uploaded {url}"
         return "FAILED (see Actions log; likely expired YOUTUBE_REFRESH_TOKEN)"
 
     except Exception as e:
         print(f"[!] Video generation/upload failed: {e}")
         return f"FAILED: {e}"
-
 
 if __name__ == "__main__":
     run_check()
