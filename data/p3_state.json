@@ -1,5 +1,5 @@
 {
-  "version": 1,
+  "version": 2,
   "cycle_episode": 59,
   "reference_spend_urad": 15.7,
   "threshold_fraction": 0.89,
@@ -8,5 +8,10 @@
   "reinflation_asof": "2026-12-20",
   "status": "RECHARGING",
   "detection_time_utc": null,
-  "updated_utc": "2026-12-20T18:50:53Z"
+  "updated_utc": "2026-12-20T18:50:53Z",
+  "alert_level": "ADVISORY",
+  "alert_color": "YELLOW",
+  "hvo_asof_utc": "2026-12-20T18:22:00Z",
+  "forecast_window": "Dec 26–Jan 5",
+  "prev_episode_ended": "2026-12-14"
 }
