@@ -882,9 +882,22 @@ def run_check():
 #
 # The tilt trace renders primary_df from the bot's own USGS PNG scrape,
 # unchanged. The synthesized preview trace stays preview-only and never
-# enters this file. The tremor strip waveform is decorative synthetic
-# jitter scaled by the ratio, labeled with the ratio -- never presented
-# as seismic data.
+# enters this file.
+#
+# Seismic history strip (Tod's ruling, 2026-12-20): the old strip was a
+# synthetic sine squiggle scaled by the current peak ratio -- today's
+# tremor painted across the whole window. It is replaced by the REAL
+# seismic amplitude history over the same 48 h the tilt trace shows:
+# EarthScope FDSN HV.UWE HHZ (anonymous, bench-verified 2026-12-14 and
+# 2026-12-20), fetched in 6 h chunks (8 requests, ~3.3 MB each), each
+# chunk demeaned/tapered/bandpassed 0.5-15 Hz and binned to 5-minute
+# RMS amplitude in counts. The envelope is revealed on the same clock
+# as the growing tilt line, so any rhythm in the seismic history sits
+# beside the tilt rhythm. Witness only: it never votes, never enters
+# the state engine, thresholds, or P-3. Gaps render as gaps (a bin
+# needs >=80% of its samples or it is blank, never interpolated); a
+# failed fetch renders an honest "unavailable" cell -- there is no
+# synthetic fallback, and the post is never blocked.
 #
 # Output spec is unchanged: 1920x1080 MP4 via ffmpeg (libx264, yuv420p),
 # same video_path ("kilauea_alert.mp4") and the same YouTube upload call.
@@ -1084,8 +1097,93 @@ def ease(x):
     return 1 - (1 - x) ** 3
 
 
-def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, tremor_scroll,
-               tremor_gain, pulse):
+SEISMIC_FDSN_URL = "https://service.earthscope.org/fdsnws/dataselect/1/query"
+SEISMIC_BIN_MINUTES = 5
+SEISMIC_CHUNK_HOURS = 6
+
+
+def fetch_seismic_history(start, end):
+    # Real 5-minute RMS amplitude envelope (counts, 0.5-15 Hz) for
+    # HV.UWE HHZ over [start, end] -- the same window the tilt trace
+    # shows. Returns {"bin_times": [...], "rms": np.array (NaN = gap),
+    # "bin_minutes": 5, "coverage": fraction of bins filled} or None if
+    # nothing could be fetched. Never raises; a failed chunk leaves its
+    # bins blank (gap), it does not sink the rest.
+    try:
+        from datetime import timedelta
+        from obspy import read as obspy_read
+        if start.tzinfo is None:
+            start = start.replace(tzinfo=timezone.utc)
+        if end.tzinfo is None:
+            end = end.replace(tzinfo=timezone.utc)
+        start = start.astimezone(timezone.utc)
+        end = end.astimezone(timezone.utc)
+        bin_sec = SEISMIC_BIN_MINUTES * 60
+        n_bins = max(1, int((end - start).total_seconds() // bin_sec))
+        sumsq = np.zeros(n_bins)
+        counts = np.zeros(n_bins)
+        chunk = timedelta(hours=SEISMIC_CHUNK_HOURS)
+        t0 = start
+        fetched = 0
+        while t0 < end:
+            t1 = min(t0 + chunk, end)
+            try:
+                r = requests.get(
+                    SEISMIC_FDSN_URL,
+                    params={"network": "HV", "station": "UWE",
+                            "location": "--", "channel": "HHZ",
+                            "starttime": t0.strftime("%Y-%m-%dT%H:%M:%S"),
+                            "endtime": t1.strftime("%Y-%m-%dT%H:%M:%S")},
+                    timeout=45)
+                r.raise_for_status()
+                st = obspy_read(io.BytesIO(r.content))
+                st.detrend("demean")
+                st.taper(0.01)
+                st.filter("bandpass", freqmin=0.5, freqmax=15.0,
+                          corners=4, zerophase=False)
+                for tr in st:
+                    sr = float(tr.stats.sampling_rate)
+                    data = np.asarray(tr.data, dtype=float)
+                    tr_start = tr.stats.starttime.datetime.replace(
+                        tzinfo=timezone.utc)
+                    first_bin = int((tr_start - start).total_seconds()
+                                    // bin_sec)
+                    for b in range(max(0, first_bin), n_bins):
+                        bin_start = start + timedelta(seconds=b * bin_sec)
+                        if bin_start >= t1 and bin_start >= end:
+                            break
+                        lo = int(round((bin_start - tr_start)
+                                       .total_seconds() * sr))
+                        hi = lo + int(bin_sec * sr)
+                        seg = data[max(lo, 0):hi]
+                        if seg.size:
+                            sumsq[b] += float(np.dot(seg, seg))
+                            counts[b] += seg.size
+                fetched += 1
+            except Exception as e:
+                print(f"[!] Seismic history chunk {t0} unavailable: {e}")
+            t0 = t1
+        if not fetched or not counts.any():
+            return None
+        expected = bin_sec * 100.0  # HHZ is 100 Hz
+        rms = np.full(n_bins, np.nan)
+        ok = counts >= 0.8 * expected
+        rms[ok] = np.sqrt(sumsq[ok] / counts[ok])
+        if not np.isfinite(rms).any():
+            return None
+        return {
+            "bin_times": [start + timedelta(seconds=(i + 0.5) * bin_sec)
+                          for i in range(n_bins)],
+            "rms": rms,
+            "bin_minutes": SEISMIC_BIN_MINUTES,
+            "coverage": float(np.isfinite(rms).mean()),
+        }
+    except Exception as e:
+        print(f"[!] Seismic history unavailable: {e}")
+        return None
+
+
+def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # One completed-or-partial frame of the render-v2 panel. Ported from
     # render-v2/render_v2.py draw_frame(); the only differences are the
     # absence guards below (prev panel, P-3 figures, P-3 state) so a
@@ -1316,24 +1414,54 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, tremor_scroll,
     axm.set_title("SUMMIT MAP (SCHEMATIC)", color="#cfd8dc", fontsize=11.5,
                   pad=4)
 
-    # ---- tremor strip -------------------------------------------------------
-    # Decorative synthetic jitter whose amplitude scales with the peak
-    # ratio; labeled with the ratio so the number, not the squiggle,
-    # carries the information. Never presented as seismic data.
+    # ---- seismic history strip (real data, witness only) ------------------
+    # 5-minute RMS amplitude envelope, HV.UWE HHZ, same 48 h window as
+    # the tilt trace, revealed on the tilt line's clock (bins up to the
+    # trace head). Log scale; gaps are blank, never interpolated. No
+    # data = honest "unavailable", never a synthetic squiggle.
     axtrem = fig.add_axes([0.845, 0.235, 0.14, 0.115])
     axtrem.set_xlim(0, 100)
-    axtrem.set_ylim(-1.5, 1.5)
     axtrem.axis("off")
     axtrem.set_facecolor(PANEL)
-    xs = np.arange(100)
-    wave = (np.sin((xs + tremor_scroll) * 0.55) * 0.45
-            + np.sin((xs + tremor_scroll * 1.7) * 1.31) * 0.3
-            + np.sin((xs * 3.7 + tremor_scroll * 2.3)) * 0.25)
-    amp = min(1.3, d["peak_ratio"] / 22.0) * tremor_gain
-    axtrem.plot(xs, wave * amp, color=accent, lw=2)
-    axtrem.axhline(0, color=SPINE, lw=1)
-    axtrem.set_title(f"TREMOR STRIP \u00b7 {d['peak_ratio']:.1f}\u00d7",
-                     color="#cfd8dc", fontsize=12.5, pad=3)
+    seis = d.get("seismic_history")
+    if seis and np.isfinite(seis["rms"]).any():
+        def _naive_utc(t):
+            return (t.astimezone(timezone.utc).replace(tzinfo=None)
+                    if getattr(t, "tzinfo", None) is not None else t)
+        t_start = _naive_utc(times[0])
+        span = (_naive_utc(times[-1]) - t_start).total_seconds() or 1.0
+        head = _naive_utc(times[n_show - 1])
+        bin_naive = [_naive_utc(bt) for bt in seis["bin_times"]]
+        xs = np.array([(bt - t_start).total_seconds() / span * 100.0
+                       for bt in bin_naive])
+        log_rms = np.log10(seis["rms"])
+        shown = np.where(np.array([bt <= head for bt in bin_naive]),
+                         log_rms, np.nan)
+        finite = log_rms[np.isfinite(log_rms)]
+        lo_y = math.floor(finite.min() * 2) / 2.0
+        hi_y = math.ceil(finite.max() * 2) / 2.0
+        if hi_y - lo_y < 0.5:
+            hi_y = lo_y + 0.5
+        axtrem.set_ylim(lo_y, hi_y)
+        axtrem.fill_between(xs, lo_y, shown, color=accent, alpha=0.35,
+                            step="mid", linewidth=0)
+        axtrem.plot(xs, shown, color=accent, lw=1.6, drawstyle="steps-mid")
+        axtrem.text(1, hi_y, f"{10 ** hi_y:,.0f}", color=MUTED,
+                    fontsize=8, va="top")
+        axtrem.text(1, lo_y, f"{10 ** lo_y:,.0f}", color=MUTED,
+                    fontsize=8, va="bottom")
+        axtrem.text(50, lo_y - 0.02 * (hi_y - lo_y),
+                    f"{seis['bin_minutes']}-min RMS counts \u00b7 48h \u00b7 "
+                    f"witness, not voting",
+                    color=MUTED, fontsize=8, ha="center", va="top")
+    else:
+        axtrem.set_ylim(0, 10)
+        axtrem.text(50, 6.2, "SEISMIC HISTORY", color=TEXT, fontsize=11,
+                    weight="bold", ha="center", va="center")
+        axtrem.text(50, 3.4, "unavailable (fetch failed)", color=MUTED,
+                    fontsize=9.5, ha="center", va="center")
+    axtrem.set_title("SEISMIC HISTORY \u00b7 HV.UWE HHZ",
+                     color="#cfd8dc", fontsize=11, pad=3)
 
     # ---- bottom: watch-lights + ticker -------------------------------------
     # (Ellipse, not Circle: this axes is far wider than tall in pixels, so a
@@ -1413,6 +1541,14 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
 
     workdir = tempfile.mkdtemp(prefix="kilauea_v2_")
     try:
+        seismic_history = fetch_seismic_history(times[0], times[-1])
+        if seismic_history:
+            print(f"[+] Seismic history: HV.UWE HHZ "
+                  f"{seismic_history['bin_minutes']}-min RMS, "
+                  f"{seismic_history['coverage']:.0%} bin coverage.")
+        else:
+            print("[*] Seismic history unavailable; rendering honest "
+                  "unavailable cell (no synthetic fallback).")
         cam_image, cam_name, cam_timestamp = fetch_crater_cam(workdir)
         if cam_image:
             print(f"[+] Crater cam: {cam_name} frame {cam_timestamp or 'timestamp unknown'}")
@@ -1440,13 +1576,14 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "cam_name": cam_name,
             "cam_timestamp": cam_timestamp,
             "goes_line": goes_line,
+            "seismic_history": seismic_history,
         }
         frames_dir = os.path.join(workdir, "frames")
         os.makedirs(frames_dir, exist_ok=True)
         for i in range(RENDER_V2_FRAMES):
             # 60 s readable pacing, phases in seconds: 0-3 s header
             # hold, trace draws 3-38 s, V settles 2-18 s, recovery
-            # fill 5-30 s, tremor fades in 0-8 s and scrolls slowly,
+            # fill 5-30 s, seismic envelope revealed with the trace,
             # final panel held still 38-60 s. Header, watch-lamps and
             # GOES line are drawn every frame (held, never animated).
             sec = i / RENDER_V2_FPS
@@ -1455,8 +1592,6 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
                 trace_frac=ease(min(max((sec - 3.0) / 35.0, 0.0), 1.0)),
                 v_disp=v_net * ease(min(max((sec - 2.0) / 16.0, 0.0), 1.0)),
                 fill_disp=latest_disp * ease(min(max((sec - 5.0) / 25.0, 0.0), 1.0)),
-                tremor_scroll=sec * 10.8,
-                tremor_gain=ease(min(sec / 8.0, 1.0)),
                 pulse=0.5 + 0.5 * math.sin(sec * 2.16),
             )
             fig.savefig(os.path.join(frames_dir, f"f{i:04d}.png"),
