@@ -923,7 +923,10 @@ CAM_URLS = [
     ("K2cam", "https://volcanoes.usgs.gov/cams/KI/K2cam/images/M.jpg"),
     ("KWcam", "https://volcanoes.usgs.gov/cams/KI/KWcam/images/M.jpg"),
     ("V1cam", "https://volcanoes.usgs.gov/cams/KI/V1cam/images/M.jpg"),
+    ("F1cam thermal", "https://volcanoes.usgs.gov/cams/KI/F1cam/images/M.jpg"),
 ]
+CAM_STALE_MINUTES = 30
+CAM_DARK_MEAN = 12.0  # 0-255 mean brightness; below = night-dark frame
 CAM_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
     "Referer": "https://www.usgs.gov/volcanoes/kilauea/webcams",
@@ -1011,32 +1014,61 @@ def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac,
 
 
 def fetch_crater_cam(workdir):
-    # Gap 4: newest USGS HVO summit webcam still. Tries K2cam, then KWcam,
-    # then V1cam; the frame's timestamp comes from the response
-    # Last-Modified header. Returns (image_path, cam_name, timestamp_str)
-    # or (None, None, None) on ANY failure -- the caller renders the
-    # labeled placeholder instead, so a cam outage never blocks a panel.
-    for name, url in CAM_URLS:
+    # Newest USGS HVO summit webcam still. Night hours HST try the F1cam
+    # thermal first (heat reads through darkness); day tries K2cam first.
+    # Every candidate is validated as a real image; a near-black visible
+    # frame falls through to the next camera (thermal last) instead of
+    # rendering darkness as if it were a view. Returns
+    # (image_path, cam_name, timestamp_str, age_min) or
+    # (None, None, None, None) on ANY failure -- the caller renders an
+    # honest unavailable cell, so a cam outage never blocks a panel and
+    # never poses as live. NOTE: volcanoes.usgs.gov refuses the bench
+    # machine (HTTP 403); this fetch is proven only on the Actions runner.
+    from datetime import timedelta
+    hst_hour = (datetime.now(timezone.utc) - timedelta(hours=10)).hour
+    night = hst_hour >= 18 or hst_hour < 6
+    order = ([CAM_URLS[-1]] + CAM_URLS[:-1]) if night else CAM_URLS
+    dark_fallback = None
+    for name, url in order:
         try:
             resp = requests.get(url, headers=CAM_HEADERS, timeout=15)
             if resp.status_code != 200 or not resp.content:
                 print(f"[!] Cam {name}: HTTP {resp.status_code}; trying next.")
                 continue
-            img_path = os.path.join(workdir, f"cam_{name}.jpg")
+            from PIL import Image as PILImage
+            img = PILImage.open(io.BytesIO(resp.content)).convert("L")
+            if img.width < 100 or img.height < 100:
+                print(f"[!] Cam {name}: implausibly small frame; trying next.")
+                continue
+            mean_bright = float(np.asarray(img, dtype=float).mean())
+            img_path = os.path.join(workdir, f"cam_{name.split()[0]}.jpg")
             with open(img_path, "wb") as fh:
                 fh.write(resp.content)
-            ts = None
+            ts, age_min = None, None
             lm = resp.headers.get("Last-Modified")
             if lm:
                 try:
                     from email.utils import parsedate_to_datetime
-                    ts = parsedate_to_datetime(lm).strftime("%Y-%m-%d %H:%M UTC")
+                    dt = parsedate_to_datetime(lm)
+                    ts = dt.strftime("%Y-%m-%d %H:%M UTC")
+                    age_min = max(0.0, (datetime.now(timezone.utc)
+                                        - dt).total_seconds() / 60.0)
                 except Exception:
-                    ts = None
-            return img_path, name, ts
+                    ts, age_min = None, None
+            if mean_bright < CAM_DARK_MEAN and "thermal" not in name:
+                print(f"[*] Cam {name}: frame near-black "
+                      f"(mean {mean_bright:.0f}); trying next camera.")
+                if dark_fallback is None:
+                    dark_fallback = (img_path, name, ts, age_min)
+                continue
+            return img_path, name, ts, age_min
         except Exception as e:
             print(f"[!] Cam {name} fetch failed: {e}; trying next.")
-    return None, None, None
+    # All visible frames dark and thermal unreachable: the dark frame is
+    # still the real frame -- show it labeled, never a placeholder fake.
+    if dark_fallback is not None:
+        return dark_fallback
+    return None, None, None, None
 
 
 def _split_state(state):
@@ -1219,7 +1251,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     axh.set_xlim(0, 100)
     axh.set_ylim(0, 10)
     axh.axis("off")
-    axh.text(1.2, 7.6, "K\u012aLAUEA GEODETIC & SEISMIC MONITOR",
+    axh.text(1.2, 7.6, "K\u012aLAUEA MONITOR",
              color=TITLE_BLUE, fontsize=18.5, weight="bold", va="center")
     axh.text(1.2, 4.9, f"PANEL: {d['latest_time']}",
              color=MUTED, fontsize=14.5, va="center")
@@ -1233,16 +1265,16 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     axh.add_patch(badge)
     axh.text(35.9, 5.0, f"STATE {d['state_code']}", color="#12151c",
              fontsize=33, weight="bold", ha="center", va="center")
-    axh.text(44.2, 6.6, d["state_label"], color=TEXT, fontsize=16,
+    axh.text(44.2, 6.6, d["state_label"][:34], color=TEXT, fontsize=14.5,
              weight="bold", va="center")
-    axh.text(44.2, 3.7, d["spatial_summary"], color=MUTED, fontsize=14,
+    axh.text(44.2, 3.7, d["spatial_summary"][:40], color=MUTED, fontsize=12.5,
              va="center")
 
     # big metrics (right)
     metrics = [
-        (69.0, "BALANCE  V", f"{d['v_net']:+.4f}"),
-        (80.0, "MOMENTUM  M", f"{d['m_net']:.4f}"),
-        (90.5, "TREMOR", f"{d['peak_ratio']:.1f}\u00d7"),
+        (71.5, "BALANCE  V", f"{d['v_net']:+.4f}"),
+        (82.5, "MOMENTUM  M", f"{d['m_net']:.4f}"),
+        (93.0, "TREMOR", f"{d['peak_ratio']:.1f}\u00d7"),
     ]
     for x, label, value in metrics:
         axh.text(x, 7.4, label, color=MUTED, fontsize=13, ha="center",
@@ -1251,7 +1283,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
                  va="center", weight="bold")
 
     # ---- tilt trace (primary_df from the bot's own USGS PNG scrape) ------
-    axt = fig.add_axes([0.045, 0.205, 0.545, 0.565])
+    axt = fig.add_axes([0.045, 0.285, 0.545, 0.485])
     axt.set_facecolor(PANEL)
     n_show = max(2, int(len(times) * trace_frac))
     axt.plot(times[:n_show], tilt[:n_show], color=TRACE, lw=3.5,
@@ -1266,10 +1298,11 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     axt.set_ylim(lo - 0.05, hi + 0.08)
     axt.set_title("U\u0113kahuna (UWD) Tilt Trajectory \u2014 48 Hours",
                   color="#cfd8dc", fontsize=17, pad=8)
-    axt.set_ylabel("Ground Tilt (\u00b5rad)", color="#cfd8dc", fontsize=15)
+    axt.set_ylabel("Ground Tilt (\u00b5rad)", color="#cfd8dc", fontsize=15, labelpad=2)
     axt.tick_params(colors=MUTED, labelsize=14)
     axt.grid(True, linestyle="--", alpha=0.3, color=GRID)
     axt.xaxis.set_major_formatter(mdates.DateFormatter("%m-%d %H:%M"))
+    axt.xaxis.set_major_locator(mdates.HourLocator(interval=12))
     for spine in axt.spines.values():
         spine.set_color(SPINE)
 
@@ -1277,7 +1310,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # Sits in the trace's empty upper-left. With a fetched still it shows
     # the image with camera name + the frame's own timestamp; without one
     # it draws the labeled placeholder -- a cam outage never blocks a panel.
-    axc = fig.add_axes([0.058, 0.578, 0.235, 0.162])
+    axc = fig.add_axes([0.058, 0.588, 0.235, 0.152])
     axc.set_xlim(0, 10)
     axc.set_ylim(0, 10)
     axc.axis("off")
@@ -1288,14 +1321,19 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
         from PIL import Image as PILImage
         axc.imshow(PILImage.open(cam_img), extent=(0.15, 9.85, 2.1, 9.85),
                    aspect="auto", zorder=2)
+        age = d.get("cam_age_min")
+        age_txt = (f" \u00b7 {age:.0f}m old"
+                   + (" STALE" if age > CAM_STALE_MINUTES else "")
+                   if age is not None else " \u00b7 frame time unknown")
         caption = (f"USGS {d.get('cam_name', 'K2cam')} \u00b7 "
-                   f"{d.get('cam_timestamp', '')}")
+                   f"{d.get('cam_timestamp') or 'timestamp unknown'}"
+                   f"{age_txt}")
     else:
         axc.text(5, 6.9, "USGS K2cam", color=TEXT, fontsize=14, weight="bold",
                  ha="center", va="center", zorder=3)
-        axc.text(5, 5.2, "U\u0113kahuna bluff \u2014 live frame at render time",
+        axc.text(5, 5.2, "frame unavailable (fetch failed)",
                  color=MUTED, fontsize=11, ha="center", va="center", zorder=3)
-        caption = "USGS K2cam \u00b7 LIVE FRAME AT RENDER TIME"
+        caption = "USGS summit cams \u00b7 UNAVAILABLE \u00b7 no frame shown"
     axc.text(5, 1.05, caption, color=MUTED, fontsize=10.5, ha="center",
              va="center", zorder=3)
 
@@ -1349,6 +1387,28 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
                                    edgecolor=MUTED, lw=2.5))
         axtank.add_patch(Rectangle((3.4, 0), 3.4, fill_disp,
                                    facecolor=accent, alpha=0.85, edgecolor="none"))
+        # Breathing fill edge: glow amplitude tied to the REAL seismic
+        # envelope's recent level vs its own 48 h median. No envelope =
+        # still edge; nothing breathes on invented data.
+        breath = 0.0
+        seis_b = d.get("seismic_history")
+        if seis_b is not None:
+            rms_b = np.asarray(seis_b["rms"], dtype=float)
+            fin = rms_b[np.isfinite(rms_b)]
+            if len(fin) >= 24:
+                recent = np.nanmedian(rms_b[-24:])
+                level = float(np.clip(recent / max(np.median(fin), 1e-9),
+                                      0.5, 2.0)) - 0.5
+                breath = level / 1.5
+        if breath > 0 and fill_disp > 0:
+            glow_h = 0.3 + 1.3 * breath * pulse
+            axtank.add_patch(Rectangle(
+                (3.4, max(0.0, fill_disp - glow_h)), 3.4, glow_h,
+                facecolor="#ffffff", alpha=0.16 + 0.42 * breath * pulse,
+                edgecolor="none", zorder=3))
+            axtank.plot([3.4, 6.8], [fill_disp, fill_disp], color="#ffffff",
+                        lw=2.0 + 5.0 * breath * pulse,
+                        alpha=0.35 + 0.6 * breath * pulse, zorder=4)
         axtank.plot([2.9, 7.3], [line, line], color=accent, lw=2.5, ls=(0, (5, 3)))
         axtank.plot([2.9, 7.3], [spend, spend], color=TEXT, lw=2)
         axtank.text(3.15, line, f"{line:.1f}\nP-3 LINE", color=accent, fontsize=12,
@@ -1383,7 +1443,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
              weight="bold", va="center")
 
     # ---- summit map inset (schematic) --------------------------------------
-    axm = fig.add_axes([0.845, 0.435, 0.14, 0.155])
+    axm = fig.add_axes([0.825, 0.285, 0.16, 0.26])
     axm.set_xlim(0, 10)
     axm.set_ylim(0, 6)
     axm.set_aspect("equal")
@@ -1419,7 +1479,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # the tilt trace, revealed on the tilt line's clock (bins up to the
     # trace head). Log scale; gaps are blank, never interpolated. No
     # data = honest "unavailable", never a synthetic squiggle.
-    axtrem = fig.add_axes([0.845, 0.235, 0.14, 0.115])
+    axtrem = fig.add_axes([0.045, 0.190, 0.545, 0.072])
     axtrem.set_xlim(0, 100)
     axtrem.axis("off")
     axtrem.set_facecolor(PANEL)
@@ -1438,30 +1498,34 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
         shown = np.where(np.array([bt <= head for bt in bin_naive]),
                          log_rms, np.nan)
         finite = log_rms[np.isfinite(log_rms)]
-        lo_y = math.floor(finite.min() * 2) / 2.0
-        hi_y = math.ceil(finite.max() * 2) / 2.0
-        if hi_y - lo_y < 0.5:
-            hi_y = lo_y + 0.5
+        lo_y = math.floor(finite.min() * 10) / 10.0 - 0.05
+        hi_y = math.ceil(finite.max() * 10) / 10.0 + 0.05
+        if hi_y - lo_y < 0.3:
+            hi_y = lo_y + 0.3
         axtrem.set_ylim(lo_y, hi_y)
-        axtrem.fill_between(xs, lo_y, shown, color=accent, alpha=0.35,
-                            step="mid", linewidth=0)
-        axtrem.plot(xs, shown, color=accent, lw=1.6, drawstyle="steps-mid")
+        for frac_g, alpha_g in ((1.0, 0.10), (0.72, 0.16), (0.45, 0.24)):
+            axtrem.fill_between(xs, lo_y, lo_y + (shown - lo_y) * frac_g,
+                                color=accent, alpha=alpha_g,
+                                step="mid", linewidth=0)
+        axtrem.plot(xs, shown, color=accent, lw=2.0, drawstyle="steps-mid")
         axtrem.text(1, hi_y, f"{10 ** hi_y:,.0f}", color=MUTED,
-                    fontsize=8, va="top")
+                    fontsize=10, va="top")
         axtrem.text(1, lo_y, f"{10 ** lo_y:,.0f}", color=MUTED,
-                    fontsize=8, va="bottom")
+                    fontsize=10, va="bottom")
         axtrem.text(50, lo_y - 0.02 * (hi_y - lo_y),
                     f"{seis['bin_minutes']}-min RMS counts \u00b7 48h \u00b7 "
                     f"witness, not voting",
-                    color=MUTED, fontsize=8, ha="center", va="top")
+                    color=MUTED, fontsize=10, ha="center", va="top")
     else:
         axtrem.set_ylim(0, 10)
-        axtrem.text(50, 6.2, "SEISMIC HISTORY", color=TEXT, fontsize=11,
-                    weight="bold", ha="center", va="center")
-        axtrem.text(50, 3.4, "unavailable (fetch failed)", color=MUTED,
-                    fontsize=9.5, ha="center", va="center")
-    axtrem.set_title("SEISMIC HISTORY \u00b7 HV.UWE HHZ",
-                     color="#cfd8dc", fontsize=11, pad=3)
+        axtrem.text(2, 6.2, "SEISMIC HISTORY", color=TEXT, fontsize=11,
+                    weight="bold", ha="left", va="center")
+        axtrem.text(2, 3.4, "unavailable (fetch failed)", color=MUTED,
+                    fontsize=9.5, ha="left", va="center")
+    axtrem.text(0.6, 0.96, "SEISMIC HISTORY \u00b7 HV.UWE HHZ \u00b7 same 48h clock as tilt",
+                transform=axtrem.transAxes, color="#cfd8dc", fontsize=11.5,
+                weight="bold", va="top", ha="left",
+                bbox=dict(facecolor=BG, alpha=0.65, edgecolor="none", pad=2))
 
     # ---- bottom: watch-lights + ticker -------------------------------------
     # (Ellipse, not Circle: this axes is far wider than tall in pixels, so a
@@ -1475,14 +1539,14 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     axw.text(1.2, 8.8, ep_label,
              color="#cfd8dc", fontsize=14.5, weight="bold", va="center")
     for i, (key, label) in enumerate(WATCH_LABELS):
-        cx = 2.0 + i * 16.5
+        cx = 2.0 + i * 15.2
         lit = d["watch"].get(key, 0)
         face = accent if lit else "#232833"
         edge = accent if lit else MUTED
         axw.add_patch(Ellipse((cx, 4.0), 2.6, 4.6, facecolor=face,
                               edgecolor=edge, lw=2))
         axw.text(cx + 1.95, 4.0, label, color=TEXT if lit else MUTED,
-                 fontsize=11.8, va="center", weight="bold")
+                 fontsize=10.8, va="center", weight="bold")
     # GOES thermal witness line (display only; absent line = old panel).
     if d.get("goes_line"):
         axw.text(52.0, 0.9, d["goes_line"], color=MUTED, fontsize=12,
@@ -1549,7 +1613,7 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
         else:
             print("[*] Seismic history unavailable; rendering honest "
                   "unavailable cell (no synthetic fallback).")
-        cam_image, cam_name, cam_timestamp = fetch_crater_cam(workdir)
+        cam_image, cam_name, cam_timestamp, cam_age = fetch_crater_cam(workdir)
         if cam_image:
             print(f"[+] Crater cam: {cam_name} frame {cam_timestamp or 'timestamp unknown'}")
         else:
@@ -1575,6 +1639,7 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "cam_image": cam_image,
             "cam_name": cam_name,
             "cam_timestamp": cam_timestamp,
+            "cam_age_min": cam_age,
             "goes_line": goes_line,
             "seismic_history": seismic_history,
         }
