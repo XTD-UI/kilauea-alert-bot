@@ -1,4 +1,4 @@
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import io
 import os
 import sys
@@ -1230,13 +1230,16 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     fig = plt.figure(figsize=(19.2, 10.8), dpi=100, facecolor=BG)
     fig.patch.set_edgecolor(accent)
     fig.patch.set_linewidth(4)
+    if d.get("bench_tag"):
+        fig.text(0.99, 0.985, d["bench_tag"], ha="right", va="top",
+                 color="#ff5252", fontsize=13, weight="bold")
 
     # ---- human-first header band (Phase 1) --------------------------------
     # Plain words before any instrument readout. Absent header lines
     # (no P-3 state) leave the band empty; nothing is invented.
     header_lines = d.get("human_header_lines") or []
     if header_lines:
-        axhh = fig.add_axes([0.0, 0.92, 1.0, 0.075])
+        axhh = fig.add_axes([0.0, 0.935, 1.0, 0.06])
         axhh.set_xlim(0, 100)
         axhh.set_ylim(0, 10)
         axhh.axis("off")
@@ -1247,7 +1250,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
                       color=MUTED, fontsize=14.5, va="center")
 
     # ---- header -----------------------------------------------------------
-    axh = fig.add_axes([0.0, 0.775, 1.0, 0.145])
+    axh = fig.add_axes([0.0, 0.85, 1.0, 0.085])
     axh.set_xlim(0, 100)
     axh.set_ylim(0, 10)
     axh.axis("off")
@@ -1283,7 +1286,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
                  va="center", weight="bold")
 
     # ---- tilt trace (primary_df from the bot's own USGS PNG scrape) ------
-    axt = fig.add_axes([0.045, 0.285, 0.545, 0.485])
+    axt = fig.add_axes([0.045, 0.50, 0.545, 0.32])
     axt.set_facecolor(PANEL)
     n_show = max(2, int(len(times) * trace_frac))
     axt.plot(times[:n_show], tilt[:n_show], color=TRACE, lw=3.5,
@@ -1310,7 +1313,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # Sits in the trace's empty upper-left. With a fetched still it shows
     # the image with camera name + the frame's own timestamp; without one
     # it draws the labeled placeholder -- a cam outage never blocks a panel.
-    axc = fig.add_axes([0.058, 0.588, 0.235, 0.152])
+    axc = fig.add_axes([0.058, 0.665, 0.235, 0.145])
     axc.set_xlim(0, 10)
     axc.set_ylim(0, 10)
     axc.axis("off")
@@ -1338,7 +1341,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
              va="center", zorder=3)
 
     # ---- balance beam (V) -------------------------------------------------
-    axb = fig.add_axes([0.625, 0.615, 0.355, 0.155])
+    axb = fig.add_axes([0.625, 0.705, 0.355, 0.13])
     axb.set_xlim(-1.3, 1.3)
     axb.set_ylim(-0.95, 1.0)
     axb.axis("off")
@@ -1370,7 +1373,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     frac_known = latest is not None and bool(spend)
     top = (spend + 1.0) if spend else 19.0
     ep = d.get("p3_cycle_episode")
-    axtank = fig.add_axes([0.605, 0.205, 0.185, 0.385])
+    axtank = fig.add_axes([0.605, 0.425, 0.185, 0.27])
     axtank.set_xlim(0, 10)
     axtank.set_ylim(0, top)
     axtank.axis("off")
@@ -1397,30 +1400,47 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
             fin = rms_b[np.isfinite(rms_b)]
             if len(fin) >= 24:
                 recent = np.nanmedian(rms_b[-24:])
-                level = float(np.clip(recent / max(np.median(fin), 1e-9),
-                                      0.5, 2.0)) - 0.5
-                breath = level / 1.5
+                level = float(np.clip((recent / max(np.median(fin), 1e-9)
+                                       - 0.5) / 1.5, 0.0, 1.0))
+                # Floor so the breath is visible at 8 fps even when the
+                # recent level sits at its own median; amplitude still
+                # grows with the real envelope level. No envelope = 0.
+                breath = 0.45 + 0.55 * level
         if breath > 0 and fill_disp > 0:
-            glow_h = 0.3 + 1.3 * breath * pulse
+            glow_h = 0.4 + 2.4 * breath * pulse
             axtank.add_patch(Rectangle(
                 (3.4, max(0.0, fill_disp - glow_h)), 3.4, glow_h,
-                facecolor="#ffffff", alpha=0.16 + 0.42 * breath * pulse,
+                facecolor="#ffffff", alpha=0.06 + 0.52 * breath * pulse,
                 edgecolor="none", zorder=3))
             axtank.plot([3.4, 6.8], [fill_disp, fill_disp], color="#ffffff",
-                        lw=2.0 + 5.0 * breath * pulse,
-                        alpha=0.35 + 0.6 * breath * pulse, zorder=4)
-        axtank.plot([2.9, 7.3], [line, line], color=accent, lw=2.5, ls=(0, (5, 3)))
+                        lw=2.0 + 9.0 * breath * pulse,
+                        alpha=0.30 + 0.70 * breath * pulse, zorder=4,
+                        solid_capstyle="round")
+        # P-3 tripwire in the panel's visual language (Tod 2026-12-22):
+        # the frozen line glows as the fill approaches it; past the line
+        # it flares white-hot. Rule untouched -- style integration only.
+        proximity = float(np.clip(fill_disp / line, 0.0, 1.0)) if line else 0.0
+        for lw_g, alpha_g in ((13, 0.10), (8, 0.16), (4.5, 0.30)):
+            axtank.plot([2.9, 7.3], [line, line], color=accent, lw=lw_g,
+                        alpha=alpha_g * (0.35 + 0.65 * proximity)
+                        * (0.7 + 0.3 * pulse), solid_capstyle="round",
+                        zorder=2)
+        axtank.plot([2.9, 7.3], [line, line],
+                    color="#ffffff" if fill_disp >= line else accent,
+                    lw=2.8, ls=(0, (5, 3)), zorder=5)
         axtank.plot([2.9, 7.3], [spend, spend], color=TEXT, lw=2)
-        axtank.text(3.15, line, f"{line:.1f}\nP-3 LINE", color=accent, fontsize=12,
-                    va="center", ha="right", weight="bold")
+        axtank.text(3.15, line - 0.25, f"{line:.1f}\nP-3 TRIPWIRE",
+                    color=accent, fontsize=11.5, va="top", ha="right",
+                    weight="bold")
         prev_ep = f"EP {ep - 1} SPEND" if isinstance(ep, int) and ep >= 2 else "PREV EP SPEND"
-        axtank.text(3.15, spend, f"{spend:.1f}\n{prev_ep}", color=TEXT,
-                    fontsize=12, va="center", ha="right", weight="bold")
+        axtank.text(3.15, spend + 0.25, f"{spend:.1f}\n{prev_ep}",
+                    color=TEXT, fontsize=12, va="bottom", ha="right",
+                    weight="bold")
 
     # tank figures (own axes so the big number can sit beside the tank).
     # latest None (HVO figure pending) renders the tank empty -- the same
     # condition the old strip already handled -- with "--" figures.
-    axf = fig.add_axes([0.748, 0.205, 0.095, 0.385])
+    axf = fig.add_axes([0.748, 0.425, 0.095, 0.27])
     axf.set_xlim(0, 10)
     axf.set_ylim(0, 10)
     axf.axis("off")
@@ -1443,7 +1463,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
              weight="bold", va="center")
 
     # ---- summit map inset (schematic) --------------------------------------
-    axm = fig.add_axes([0.825, 0.285, 0.16, 0.26])
+    axm = fig.add_axes([0.845, 0.435, 0.14, 0.19])
     axm.set_xlim(0, 10)
     axm.set_ylim(0, 6)
     axm.set_aspect("equal")
@@ -1479,7 +1499,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # the tilt trace, revealed on the tilt line's clock (bins up to the
     # trace head). Log scale; gaps are blank, never interpolated. No
     # data = honest "unavailable", never a synthetic squiggle.
-    axtrem = fig.add_axes([0.045, 0.190, 0.545, 0.072])
+    axtrem = fig.add_axes([0.045, 0.42, 0.545, 0.058])
     axtrem.set_xlim(0, 100)
     axtrem.axis("off")
     axtrem.set_facecolor(PANEL)
@@ -1530,7 +1550,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # ---- bottom: watch-lights + ticker -------------------------------------
     # (Ellipse, not Circle: this axes is far wider than tall in pixels, so a
     # data-space circle would render as a flat oval.)
-    axw = fig.add_axes([0.0, 0.078, 1.0, 0.10])
+    axw = fig.add_axes([0.0, 0.358, 1.0, 0.055])
     axw.set_xlim(0, 100)
     axw.set_ylim(0, 10)
     axw.axis("off")
@@ -1539,14 +1559,14 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     axw.text(1.2, 8.8, ep_label,
              color="#cfd8dc", fontsize=14.5, weight="bold", va="center")
     for i, (key, label) in enumerate(WATCH_LABELS):
-        cx = 2.0 + i * 15.2
+        cx = 2.0 + i * 17.5
         lit = d["watch"].get(key, 0)
         face = accent if lit else "#232833"
         edge = accent if lit else MUTED
         axw.add_patch(Ellipse((cx, 4.0), 2.6, 4.6, facecolor=face,
                               edgecolor=edge, lw=2))
-        axw.text(cx + 1.95, 4.0, label, color=TEXT if lit else MUTED,
-                 fontsize=10.8, va="center", weight="bold")
+        axw.text(cx + 1.9, 4.0, label, color=TEXT if lit else MUTED,
+                 fontsize=10.2, va="center", weight="bold")
     # GOES thermal witness line (display only; absent line = old panel).
     if d.get("goes_line"):
         axw.text(52.0, 0.9, d["goes_line"], color=MUTED, fontsize=12,
@@ -1568,14 +1588,315 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
         axw.text(52.0, 4.0, "  \u00b7  ".join(segs), color=TEXT, fontsize=14,
                  va="center")
 
+
+
+    # ---- P-3 bridge band: frozen rule in the new style --------------------
+    # Tod 2026-12-22: P-3's frozen rule integrated into the new style so
+    # the panel transitions seamlessly to the Trimaxion operator. Rule
+    # untouched (0.89x spend + continuous overflows, 6h scoring, frozen
+    # 2026-11-25); this band only renders it: two condition gates with
+    # lamps, styled like the rotors below.
+    _draw_p3_bridge(fig, d, trace_frac)
+
+    # ---- Trimaxion strip (forecast layer, display only) -------------------
+    # Tod's ruling 2026-12-22: both readings side by side in the panel.
+    # P-3 above stays the frozen official tripwire, untouched. This strip
+    # is the Trimaxion Read beside it: offset / velocity / transition
+    # rotors, days-to-line with range, projection rays. Honesty labels on
+    # the surface: forecast layer, n=1 cycle, no measured probabilities.
+    # Numbers come only from data/p3_state.json: latest re-inflation,
+    # reference spend, threshold, status, prev_episode_ended, and the
+    # OPTIONAL reinflation_history list ([{"date","urad"}, ...] of
+    # HVO-published figures). Without that history the velocity and
+    # transition rotors read pending -- a velocity is never invented.
+    _draw_trimaxion_strip(fig, d, trace_frac)
+
     # ---- footer: P-3 strip + disclaimer -------------------------------------
     p3_strip = d.get("p3_strip")
     if p3_strip:
-        fig.text(0.5, 0.045, p3_strip, ha="center", fontsize=13.5, color=MUTED,
+        fig.text(0.5, 0.021, p3_strip, ha="center", fontsize=12, color=MUTED,
                  weight="bold")
-    fig.text(0.5, 0.014, DISCLAIMER, ha="center", fontsize=11.5, color=MUTED,
+    fig.text(0.5, 0.005, DISCLAIMER, ha="center", fontsize=10.5, color=MUTED,
              weight="bold")
     return fig
+
+
+
+# ---------------------------------------------------------------------------
+# Trimaxion Read strip (Tod's ruling 2026-12-22). Display only: no vote,
+# state, threshold, P-3, gate, or header-wording change. The panel is
+# presentation; the claims underneath never curve-fit -- P-3 scores as
+# frozen, this forecast layer is scored by what the mountain does, misses
+# on record. Odds language only until a frozen forecast design earns
+# numbers; no probability is ever invented here.
+def _trimaxion_read(p3_state):
+    # Pure read from p3_state fields. Returns dict or None (no state).
+    # Velocity/days-to-line exist ONLY when reinflation_history carries
+    # >=2 dated HVO figures; otherwise they stay None and render pending.
+    if not p3_state:
+        return None
+    latest = _state_float(p3_state, "latest_reinflation_urad")
+    spend = _state_float(p3_state, "reference_spend_urad")
+    thresh = _state_float(p3_state, "threshold_urad")
+    if thresh is None and spend:
+        tf = _state_float(p3_state, "threshold_fraction") or 0.89
+        thresh = tf * spend
+    read = {"latest": latest, "spend": spend, "thresh": thresh,
+            "status": p3_state.get("status"),
+            "asof": p3_state.get("reinflation_asof"),
+            "prev_ended": p3_state.get("prev_episode_ended"),
+            "overflow_status": p3_state.get("overflow_status"),
+            "history": [], "rates": {}, "days": None, "days_range": None,
+            "crossing": None}
+    hist = []
+    for item in p3_state.get("reinflation_history") or []:
+        try:
+            day = datetime.strptime(str(item["date"])[:10], "%Y-%m-%d").date()
+            hist.append((day, float(item["urad"])))
+        except Exception:
+            continue
+    hist.sort()
+    read["history"] = hist
+    if latest is not None and thresh is not None and len(hist) >= 2:
+        last_day, last_val = hist[-1]
+        rates = {}
+        span = (last_day - hist[0][0]).days
+        if span > 0:
+            rates["overall"] = (last_val - hist[0][1]) / span
+        for name, back in (("recent3", 3), ("last1", 1)):
+            prior = [h for h in hist if (last_day - h[0]).days >= back]
+            if prior:
+                d0, v0 = prior[-1]
+                if (last_day - d0).days > 0:
+                    rates[name] = (last_val - v0) / (last_day - d0).days
+        rates = {k: v for k, v in rates.items() if v and v > 0}
+        read["rates"] = rates
+        remaining = thresh - latest
+        main = rates.get("recent3") or rates.get("overall")
+        if main and remaining > 0:
+            read["days"] = remaining / main
+            lo = remaining / max(rates.values())
+            hi = remaining / min(rates.values())
+            read["days_range"] = (lo, hi)
+            try:
+                asof = datetime.strptime(str(read["asof"])[:10],
+                                         "%Y-%m-%d").date()
+            except Exception:
+                asof = last_day
+            read["crossing"] = (asof + timedelta(days=round(lo)),
+                                asof + timedelta(days=round(hi)))
+    return read
+
+
+
+def _draw_p3_bridge(fig, d, trace_frac):
+    from matplotlib.patches import FancyBboxPatch
+    reveal = float(np.clip((trace_frac - 0.05) / 0.55, 0.0, 1.0))
+    axbr = fig.add_axes([0.012, 0.327, 0.976, 0.024])
+    axbr.set_xlim(0, 100)
+    axbr.set_ylim(0, 10)
+    axbr.axis("off")
+    spend = d.get("p3_spend_urad")
+    latest = d.get("p3_latest_urad")
+    thresh_frac = d.get("p3_threshold_fraction") or 0.89
+    line = thresh_frac * spend if spend else None
+    gate_a = bool(line and latest is not None and latest >= line)
+    gate_b = bool(d.get("p3_continuous_utc")
+                  or d.get("p3_overflow_status") == "continuous")
+    axbr.text(0.4, 5.0, "P-3 FROZEN RULE \u00b7 2026-11-25",
+              color="#ffb74d", fontsize=12.5, weight="bold", va="center",
+              alpha=reveal)
+    gates = [
+        (20.0, f"(a) RECOVERY \u2265 {thresh_frac:.2f}\u00d7"
+               + (f" ({line:.1f})" if line else ""),
+         "MET" if gate_a else "NOT MET", gate_a),
+        (47.5, "(b) CONTINUOUS OVERFLOWS",
+         "BEGUN" if gate_b else "NOT YET", gate_b),
+    ]
+    for x0, label, verdict, met in gates:
+        color = "#00e676" if met else "#ffb74d"
+        axbr.add_patch(FancyBboxPatch(
+            (x0, 0.7), 26.0, 8.6,
+            boxstyle="round,pad=0.08,rounding_size=1.6",
+            facecolor="#12151c", edgecolor=color, lw=1.8, alpha=reveal))
+        axbr.scatter([x0 + 2.2], [5.0], s=170,
+                     color=color if met else "#232833",
+                     edgecolor=color, linewidth=1.8, alpha=reveal,
+                     clip_on=False, zorder=5)
+        axbr.text(x0 + 4.2, 5.0, f"{label} \u00b7 {verdict}",
+                  color=TEXT if met else MUTED, fontsize=12,
+                  weight="bold", va="center", alpha=reveal)
+    axbr.text(99.6, 5.0,
+              "detection = (a)+(b) \u00b7 6h scoring \u2192 forecast below",
+              color=MUTED, fontsize=11.5, va="center", ha="right",
+              alpha=reveal)
+
+
+def _draw_trimaxion_strip(fig, d, trace_frac):
+    import matplotlib.dates as mdates
+    from matplotlib.patches import FancyBboxPatch
+    read = d.get("trimaxion")
+    reveal = float(np.clip((trace_frac - 0.05) / 0.55, 0.0, 1.0))
+    axtx = fig.add_axes([0.012, 0.038, 0.976, 0.285])
+    axtx.set_xlim(0, 100)
+    axtx.set_ylim(0, 10)
+    axtx.axis("off")
+    axtx.add_patch(FancyBboxPatch(
+        (0.2, 0.15), 99.6, 9.7,
+        boxstyle="round,pad=0.12,rounding_size=0.45",
+        facecolor=PANEL, edgecolor="#ffb74d", lw=2.2, alpha=0.97))
+    axtx.text(1.6, 9.25, "TRIMAXION READ \u2014 FORECAST LAYER",
+              color="#ffb74d", fontsize=16, weight="bold", va="center",
+              alpha=reveal)
+    axtx.text(98.4, 9.25,
+              "n=1 cycle \u00b7 no measured probabilities \u00b7 "
+              "P-3 tripwire above is official",
+              color=MUTED, fontsize=12, va="center", ha="right",
+              alpha=reveal)
+    if not read or read.get("latest") is None or not read.get("spend"):
+        axtx.text(50, 4.6, "TRIMAXION READ UNAVAILABLE \u2014 no P-3 state",
+                  color=MUTED, fontsize=15, weight="bold", ha="center",
+                  va="center")
+        return
+    latest, spend, thresh = read["latest"], read["spend"], read["thresh"]
+    rates, days, rng = read["rates"], read["days"], read["days_range"]
+    remaining = (thresh - latest) if thresh is not None else None
+    cards = [
+        ("ROTOR 1 \u00b7 OFFSET", "#64b5f6", f"{latest:.1f} \u00b5rad",
+         [f"{latest / spend:.2f} of spend"
+          + (f" \u00b7 {latest / thresh:.0%} to P-3 line" if thresh else ""),
+          f"{remaining:.1f} \u00b5rad remaining" if remaining is not None
+          else ""]),
+        ("ROTOR 2 \u00b7 VELOCITY", "#00e676",
+         (f"{rates.get('recent3', rates.get('overall', 0)):.2f} \u00b5rad/day"
+          if rates else "\u2014 pending"),
+         ([f"recent 3-day rate",
+           " \u00b7 ".join(
+               ([f"{rates['overall']:.2f} overall"] if "overall" in rates
+                else [])
+               + ([f"{rates['last1']:.2f} last day"] if "last1" in rates
+                  else []))
+           + (" \u2014 easing" if rates.get("last1", 9e9)
+              < rates.get("recent3", 0) else "")]
+          if rates else
+          ["re-inflation history not in state yet",
+           "velocity never invented"])),
+        ("ROTOR 3 \u00b7 TRANSITION", "#ffb74d",
+         (f"~{days:.0f} days" if days else "\u2014 pending"),
+         ([f"to P-3 line at recent velocity",
+           f"range {int(rng[0])}\u2013{-int(-rng[1] // 1)} days by rate chosen"]
+          if days and rng else
+          ["days-to-line waits on velocity",
+           "tripwire above still rules"])),
+    ]
+    for i, (label, color, value, subs) in enumerate(cards):
+        x0 = 1.4 + i * 33.0
+        axtx.add_patch(FancyBboxPatch(
+            (x0, 5.55), 31.2, 3.15,
+            boxstyle="round,pad=0.1,rounding_size=0.4",
+            facecolor="#12151c", edgecolor=color, lw=1.8, alpha=reveal))
+        axtx.text(x0 + 15.6, 8.15, label, color=color, fontsize=13,
+                  weight="bold", ha="center", va="center", alpha=reveal)
+        axtx.text(x0 + 15.6, 7.05, value, color=TEXT, fontsize=27,
+                  weight="bold", ha="center", va="center", alpha=reveal)
+        for j, sub in enumerate(subs):
+            if sub:
+                axtx.text(x0 + 15.6, 6.28 - j * 0.55, sub, color=MUTED,
+                          fontsize=11.5, ha="center", va="center",
+                          alpha=reveal)
+    # projection mini-chart: same real series, dashed rays = rate
+    # projections, labeled illustrative. No history = single honest point.
+    axp = fig.add_axes([0.035, 0.068, 0.545, 0.125])
+    axp.set_facecolor("#12151c")
+    hist = read["history"]
+    top_y = max(spend, thresh or 0) * 1.06
+    axp.set_ylim(0, top_y)
+    if thresh:
+        for lw_g, alpha_g in ((9, 0.10), (5, 0.18)):
+            axp.axhline(thresh, color="#ffb74d", lw=lw_g, alpha=alpha_g)
+        axp.axhline(thresh, color="#ffb74d", lw=1.8, ls=(0, (6, 4)))
+        axp.text(0.99, thresh / top_y + 0.02, f"P-3 TRIPWIRE {thresh:.1f}",
+                 transform=axp.transAxes, color="#ffb74d", fontsize=11,
+                 weight="bold", ha="right", va="bottom")
+    if len(hist) >= 2:
+        xs = [datetime(h[0].year, h[0].month, h[0].day) for h in hist]
+        ys = [h[1] for h in hist]
+        axp.plot(xs, ys, color="#ffb74d", lw=2.6, marker="o", ms=5,
+                 markerfacecolor="#ffb74d", markeredgecolor="#ffffff",
+                 alpha=reveal)
+        axp.annotate(f"{ys[-1]:.1f}", (xs[-1], ys[-1]), color="#ffb74d",
+                     fontsize=14, weight="bold",
+                     xytext=(4, 6), textcoords="offset points")
+        ray_colors = {"overall": "#00e676", "recent3": "#64b5f6",
+                      "last1": "#ff5252"}
+        horizon = 9
+        for name, rate in rates.items():
+            end = xs[-1] + timedelta(days=horizon)
+            axp.plot([xs[-1], end],
+                     [ys[-1], ys[-1] + rate * horizon],
+                     color=ray_colors.get(name, MUTED), lw=2.0,
+                     ls=(0, (4, 3)), alpha=0.9 * reveal)
+        axp.set_xlim(xs[0] - timedelta(days=0.4),
+                     xs[-1] + timedelta(days=horizon + 0.4))
+        axp.text(0.01, 0.94,
+                 "HVO cumulative re-inflation \u00b5rad \u00b7 dashed = "
+                 "rate projections (illustrative)",
+                 transform=axp.transAxes, color=MUTED, fontsize=10.5,
+                 va="top")
+    else:
+        axp.text(0.5, 0.5,
+                 "re-inflation history not in state yet \u2014 "
+                 "projection pending",
+                 transform=axp.transAxes, color=MUTED, fontsize=12,
+                 ha="center", va="center")
+        axp.set_xlim(0, 1)
+        axp.set_xticks([])
+    axp.tick_params(colors=MUTED, labelsize=10.5)
+    axp.grid(True, linestyle="--", alpha=0.3, color=GRID)
+    axp.xaxis.set_major_formatter(mdates.DateFormatter("%b %d"))
+    for spine in axp.spines.values():
+        spine.set_color(SPINE)
+    # state + dwell + next-state read (odds language only)
+    status = (read.get("status") or "--").upper()
+    dwell = ""
+    try:
+        ended = datetime.strptime(str(read["prev_ended"])[:10],
+                                  "%Y-%m-%d").date()
+        asof = datetime.strptime(str(read["asof"])[:10], "%Y-%m-%d").date()
+        dwell = f" \u00b7 day {(asof - ended).days + 1}"
+    except Exception:
+        ended = None
+    axtx.text(62.5, 4.85, "STATE + DWELL", color=MUTED, fontsize=12,
+              weight="bold", va="center", alpha=reveal)
+    axtx.text(62.5, 4.05, f"{status}{dwell}", color="#ffb74d", fontsize=19,
+              weight="bold", va="center", alpha=reveal)
+    if ended:
+        axtx.text(62.5, 3.35, f"in state since {ended:%b %d}", color=MUTED,
+                  fontsize=11.5, va="center", alpha=reveal)
+    axtx.text(62.5, 2.55, "NEXT-STATE READ \u00b7 odds language only",
+              color=MUTED, fontsize=12, weight="bold", va="center",
+              alpha=reveal)
+    overflow = read.get("overflow_status")
+    if status == "FOUNTAINING":
+        lines = [("#ff5252", "Fountaining \u2014 HVO announced")]
+    elif overflow in ("intermittent", "continuous"):
+        lines = [("#ffb74d", "First overflows \u2014 underway"),
+                 ("#ff5252", "Fountaining \u2014 watch")]
+    else:
+        lines = [("#00e676", "Stay recharging \u2014 favored"),
+                 ("#ffb74d", "First overflows \u2014 watch"),
+                 ("#ff5252", "Fountaining \u2014 not yet")]
+    for j, (color, line) in enumerate(lines):
+        axtx.scatter([63.3], [1.85 - j * 0.62], s=110, color=color,
+                     alpha=reveal, clip_on=False)
+        axtx.text(64.6, 1.85 - j * 0.62, line, color=TEXT, fontsize=13,
+                  weight="bold", va="center", alpha=reveal)
+    if read.get("crossing"):
+        c0, c1 = read["crossing"]
+        axtx.text(98.4, 0.62,
+                  f"Line crossing \u2248 {c0:%b %d}\u2013{c1:%b %d}",
+                  color="#64b5f6", fontsize=14.5, weight="bold",
+                  ha="right", va="center", alpha=reveal)
 
 
 def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
@@ -1642,6 +1963,9 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "cam_age_min": cam_age,
             "goes_line": goes_line,
             "seismic_history": seismic_history,
+            "trimaxion": _trimaxion_read(p3_state),
+            "p3_overflow_status": (p3_state or {}).get("overflow_status"),
+            "p3_continuous_utc": (p3_state or {}).get("continuous_overflows_utc"),
         }
         frames_dir = os.path.join(workdir, "frames")
         os.makedirs(frames_dir, exist_ok=True)
