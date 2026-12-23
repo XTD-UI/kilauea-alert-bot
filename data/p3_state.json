@@ -4,15 +4,15 @@
   "reference_spend_urad": 15.7,
   "threshold_fraction": 0.89,
   "threshold_urad": 13.97,
-  "latest_reinflation_urad": 10.4,
-  "reinflation_asof": "2026-12-22",
+  "latest_reinflation_urad": 11.6,
+  "reinflation_asof": "2026-12-23",
   "status": "RECHARGING",
   "detection_time_utc": null,
-  "updated_utc": "2026-12-22T20:50:52Z",
+  "updated_utc": "2026-12-23T19:50:56Z",
   "alert_level": "ADVISORY",
   "alert_color": "YELLOW",
-  "hvo_asof_utc": "2026-12-22T20:09:00Z",
-  "forecast_window": "Dec 27–Jan 4",
+  "hvo_asof_utc": "2026-12-23T19:41:00Z",
+  "forecast_window": "Dec 26–Jan 2",
   "prev_episode_ended": "2026-12-14",
   "reinflation_history": [
     {
@@ -46,6 +46,10 @@
     {
       "date": "2026-12-22",
       "urad": 10.4
+    },
+    {
+      "date": "2026-12-23",
+      "urad": 11.6
     }
   ]
 }
