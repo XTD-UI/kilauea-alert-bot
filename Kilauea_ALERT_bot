@@ -292,7 +292,12 @@ STATION_CONFIG = {
     },
 }
 
-FALLBACK_CSV_URL = "https://raw.githubusercontent.com/madisonrickert/kilauea-tracker/main/data/tilt_history.csv"
+# Mirror retirement (Tod, 2026-12-23): the third-party tilt mirror
+# that used to back up the UWD PNG scrape is retired entirely. It
+# died 2026-04-25 and, with no freshness check, published an April
+# panel in December. No fallback source replaces it: PNG failure
+# means UWD unavailable and the run stands down -- silence over
+# stale, per the stale law.
 
 # Modality staleness budgets (minutes)
 STALE_TILT_MINUTES = 720      # UWD PNG Last-Modified age
@@ -506,40 +511,17 @@ def png_obs_age_minutes(url):
 
 
 def fetch_station_telemetry(code, config):
+    # USGS PNG scrape is the only tilt source (mirror retired
+    # 2026-12-23, see note at STALE_TILT_MINUTES). On failure the
+    # station is unavailable; run_check stands down if UWD is the
+    # one missing -- no video, no card, no archive. Silence over
+    # stale.
     try:
         print(f"[+] Scraping live {config['label']}...")
         df = scrape_single_usgs_png(config["url"], code)
         return df, "USGS Real-time PNG"
     except Exception as e:
         print(f"[!] Station {code} PNG notice: {e}")
-        if code == "UWD":
-            # Primary summit fallback to CSV
-            try:
-                print("[+] Falling back to UWD Geodetic Archive CSV...")
-                df = pd.read_csv(FALLBACK_CSV_URL)
-                time_col = [
-                    c for c in df.columns
-                    if any(k in str(c).lower() for k in ("time", "date", "utc"))
-                ][0]
-                df["timestamp_utc"] = pd.to_datetime(df[time_col], utc=True, errors="coerce")
-                df = (
-                    df.dropna(subset=["timestamp_utc"])
-                    .sort_values("timestamp_utc")
-                    .reset_index(drop=True)
-                )
-                candidates = [
-                    c for c in df.columns
-                    if any(k in str(c).lower() for k in ("tilt", "radial", "urad", "µrad"))
-                ]
-                tilt_col = (
-                    candidates[0]
-                    if candidates
-                    else df.select_dtypes(include=[np.number]).columns[0]
-                )
-                df["tilt_urad"] = pd.to_numeric(df[tilt_col], errors="coerce").ffill().bfill()
-                return df[["timestamp_utc", "tilt_urad"]], "USGS UWD Archive CSV"
-            except Exception as ex:
-                print(f"[!] CSV fallback failed for UWD: {ex}")
         return None, "Offline / Unreachable"
 
 
@@ -981,6 +963,24 @@ def load_last_panel():
                     prev = json.load(fh)
                 if (isinstance(prev, dict)
                         and all(k in prev for k in ("time", "v_net", "m_net", "peak_ratio"))):
+                    # Ticker guard (2026-12-23): a prev panel older
+                    # than 72h is not a "what changed" baseline --
+                    # return None so the ticker hides once instead
+                    # of comparing across seasons (the April-mirror
+                    # incident). Upload bookkeeping is unaffected:
+                    # a >72h-old panel's upload_date/baseline_date
+                    # are never today, so _upload_bookkeeping would
+                    # default identically. Unparseable time also
+                    # hides the ticker; never guess an age.
+                    try:
+                        prev_dt = datetime.strptime(
+                            str(prev["time"]), "%Y-%m-%d %H:%M UTC"
+                        ).replace(tzinfo=timezone.utc)
+                    except Exception:
+                        return None
+                    if (datetime.now(timezone.utc) - prev_dt
+                            ).total_seconds() > 72 * 3600:
+                        return None
                     return prev
                 return None
         return None
