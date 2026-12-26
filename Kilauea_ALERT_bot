@@ -1988,6 +1988,26 @@ def _draw_trimaxion_strip(fig, d, trace_frac):
                   ha="right", va="center", alpha=reveal)
 
 
+# Panel feed (Tod, 2026-12-26): OBS scene pages pull the finished panel
+# as a still. On the final held frame of a real render, also save that
+# exact frame as data/panel.jpg (1920x1080 JPEG); the workflow archive
+# step commits it beside last_panel.json. Gate skips and stand-downs
+# render nothing and write nothing -- the previous panel.jpg stays with
+# its printed panel time, so stale shows as stale. Never raises into
+# the post path; no state/vote/threshold/P-3/gate/card change.
+PANEL_FEED_PATH = os.path.join("data", "panel.jpg")
+
+
+def _save_panel_feed(fig):
+    try:
+        os.makedirs("data", exist_ok=True)
+        fig.savefig(PANEL_FEED_PATH, format="jpg", facecolor=BG,
+                    pil_kwargs={"quality": 85})
+        print(f"[+] Panel feed frame saved: {PANEL_FEED_PATH}")
+    except Exception as e:
+        print(f"[*] Panel feed save failed (post unaffected): {e}")
+
+
 def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
                     latest_time, p3_state, station_metrics, prev_panel, video_path,
                     goes_line=None):
@@ -2074,6 +2094,9 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             )
             fig.savefig(os.path.join(frames_dir, f"f{i:04d}.png"),
                         facecolor=BG)
+            if i == RENDER_V2_FRAMES - 1:
+                # Final held frame -- the exact panel the video ends on.
+                _save_panel_feed(fig)
             plt.close(fig)
 
         cmd = ["ffmpeg", "-y", "-framerate", str(RENDER_V2_FPS), "-i",
