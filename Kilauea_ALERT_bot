@@ -2113,7 +2113,7 @@ def _save_panel_feed(fig):
 
 def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
                     latest_time, p3_state, station_metrics, prev_panel, video_path,
-                    goes_line=None, mirova_line=None):
+                    goes_line=None, mirova_line=None, still_only=False):
     # Render the animated render-v2 panel (RENDER_V2_FRAMES frames) from the
     # bot's own values and assemble video_path with ffmpeg -- libx264,
     # yuv420p, 1920x1080, the same output spec as the current bot. Raises on
@@ -2182,7 +2182,11 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
         }
         frames_dir = os.path.join(workdir, "frames")
         os.makedirs(frames_dir, exist_ok=True)
-        for i in range(RENDER_V2_FRAMES):
+        # still_only (panel-feed fix 2026-12-26): render ONLY the final
+        # held frame for data/panel.jpg, no video. Used when the upload
+        # gate skips, so the OBS feed stays fresh every posted run.
+        frame_range = (RENDER_V2_FRAMES - 1,) if still_only else range(RENDER_V2_FRAMES)
+        for i in frame_range:
             # 60 s readable pacing, phases in seconds: 0-3 s header
             # hold, trace draws 3-38 s, V settles 2-18 s, recovery
             # fill 5-30 s, seismic envelope revealed with the trace,
@@ -2203,6 +2207,9 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
                 _save_panel_feed(fig)
             plt.close(fig)
 
+        if still_only:
+            print("[+] Panel feed still rendered (upload gate skipped).")
+            return
         cmd = ["ffmpeg", "-y", "-framerate", str(RENDER_V2_FPS), "-i",
                os.path.join(frames_dir, "f%04d.png"),
                "-c:v", "libx264", "-pix_fmt", "yuv420p", "-vf",
@@ -2339,6 +2346,20 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
     allowed, kind, reason = upload_gate(state, prev_panel, now_utc)
     if not allowed:
         print(f"[*] YouTube upload skipped: {reason} (now {now_utc:%H:%M} UTC).")
+        # Panel feed must not ride the upload gate (fix 2026-12-26):
+        # run #498 at 18:53 UTC was State I-0 outside the 00/12 UTC
+        # upload windows, so no render happened and data/panel.jpg
+        # never published. Render the final panel frame as a still on
+        # every gate-skipped posted run; upload behavior unchanged.
+        try:
+            render_v2_video(primary_df, state, v_net, m_net, peak_ratio,
+                            spatial_summary, latest_time, load_p3_state(),
+                            station_metrics or {}, prev_panel,
+                            "kilauea_alert.mp4",
+                            goes_line=goes_line, mirova_line=mirova_line,
+                            still_only=True)
+        except Exception as e:
+            print(f"[*] Panel feed still failed (post unaffected): {e}")
         return f"skipped ({reason})"
 
     try:
