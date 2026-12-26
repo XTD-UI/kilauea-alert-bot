@@ -63,6 +63,9 @@ jobs:
           if [ -f data/last_panel.json ]; then
             git add data/last_panel.json
           fi
+          if [ -f data/panel.jpg ]; then
+            git add data/panel.jpg
+          fi
           if git diff --cached --quiet; then
             echo "Nothing new to commit."
           else
