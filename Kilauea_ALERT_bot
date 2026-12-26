@@ -591,6 +591,15 @@ def run_check():
 
     if not station_metrics or "UWD" not in station_metrics:
         print("[!] Insufficient network data: Primary station UWD not available.")
+        # Feed-health log (2026-12-26): count the stand-down too --
+        # a run that posted nothing is exactly the drop Tod wants
+        # counted near episodes. Bookkeeping only; never raises.
+        record_feed_health({
+            "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "outcome": "stand_down_uwd",
+            "stations_present": sorted(station_metrics.keys()),
+            "goes": _goes_feed_health(goes_witness),
+        })
         return
 
     latest_sensor_time = primary_df["timestamp_utc"].iloc[-1].strftime("%Y-%m-%d %H:%M UTC")
@@ -823,6 +832,24 @@ def run_check():
     # dump_uwd_series() never raises — so this cannot affect the posts.
     # The workflow's archive step appends the dump to
     # data/tilt_series_runner.csv and commits it after this script exits.
+    # Feed-health log (2026-12-26): one compact row per posted run
+    # -- stations present, stale modalities, observation ages,
+    # InSAR word, GOES age/status -- so feed drops near episodes
+    # can be counted instead of remembered. Bookkeeping only:
+    # no state, vote, threshold, P-3, gate, card, or panel change.
+    # Cam and seismic-history witnesses are fetched inside the
+    # render and are not in v1 rows.
+    record_feed_health({
+        "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "outcome": "posted",
+        "state": state.split(" (")[0],
+        "stations_present": sorted(station_metrics.keys()),
+        "stale_keys": list(stale_keys),
+        "modality_ages_min": {m["key"]: _feed_health_age(m.get("obs_age_min"))
+                              for m in modalities},
+        "insar": insar_status.split(" ")[0],
+        "goes": _goes_feed_health(goes_witness),
+    })
     dump_uwd_series(primary_df, station_metrics["UWD"]["src"], now)
 
 
@@ -988,6 +1015,63 @@ def load_last_panel():
         return None
 
 
+FEED_HEALTH_LOG_CAP = 240
+
+
+def _feed_health_age(value):
+    # Compact JSON-safe age: one decimal, None when unknown.
+    try:
+        return round(float(value), 1) if value is not None else None
+    except Exception:
+        return None
+
+
+def _goes_feed_health(goes):
+    if not goes:
+        return {"status": "unavailable", "age_min": None}
+    age = _feed_health_age(goes.get("age_min"))
+    status = "stale" if (age is not None and age > GOES_STALE_MINUTES) else "live"
+    return {"status": status, "age_min": age}
+
+
+def _read_last_panel_raw():
+    # Raw dict of data/last_panel.json, {} when missing/malformed.
+    try:
+        path = _last_panel_path()
+        if os.path.exists(path):
+            with open(path, "r", encoding="utf-8") as fh:
+                raw = json.load(fh)
+            if isinstance(raw, dict):
+                return raw
+    except Exception:
+        pass
+    return {}
+
+
+def record_feed_health(row):
+    # Feed-health log (2026-12-26): append one row to
+    # "feed_health_log" inside data/last_panel.json -- the file
+    # the workflow already commits each run, so the log persists
+    # with no workflow change. All existing keys preserved; log
+    # capped at the last FEED_HEALTH_LOG_CAP rows (~30 days at
+    # 8 runs/day). Never raises: a failed write costs one row,
+    # never the post. Missing/malformed file starts from {} and
+    # still writes the log.
+    try:
+        raw = _read_last_panel_raw()
+        log = raw.get("feed_health_log")
+        if not isinstance(log, list):
+            log = []
+        log.append(row)
+        raw["feed_health_log"] = log[-FEED_HEALTH_LOG_CAP:]
+        path = _last_panel_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh)
+    except Exception as e:
+        print(f"[!] feed_health_log write failed (row lost): {e}")
+
+
 def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac,
                     upload_bookkeeping=None):
     # Gap 1 (write side): persist this panel at the end of a successful
@@ -1005,6 +1089,11 @@ def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac,
                    "peak_ratio": peak_ratio, "recovery_frac": recovery_frac}
         if isinstance(upload_bookkeeping, dict):
             payload.update(upload_bookkeeping)
+        # Feed-health log rides in this file; a panel save must
+        # never wipe it.
+        existing_log = _read_last_panel_raw().get("feed_health_log")
+        if isinstance(existing_log, list):
+            payload["feed_health_log"] = existing_log
         path = _last_panel_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
