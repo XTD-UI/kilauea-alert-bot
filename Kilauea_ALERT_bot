@@ -403,6 +403,90 @@ def format_goes_witness(goes, panel=False):
             f"[witness only, not voting]")
 
 
+# ---------------------------------------------------------------------------
+# MIROVA VRP witness (2026-12-26, Tod approved) -- display only.
+#
+# Volcanic radiative power from MIROVA (Univ. of Turin) dashboard JSON
+# embedded in mirovaweb.it page HTML, volcano_id 332010 (Kilauea),
+# bench-proven 2026-12-14 and re-proven live 2026-12-26. Sensors:
+# VIIRS (750 m, headline magnitude), VIIRS375 (saturates/underestimates
+# at high activity per MIROVA itself -- shown on card, not panel
+# headline), MODIS. Pass cadence VIIRS 4-6/day, MODIS 3-4/day, NRT
+# latency 1-4 h, so a pass a few hours old is normal; STALE tags when
+# the newest pass is >12 h old (a full pass cycle missed). VRP 0 means
+# no detection on that pass, stated as such, never as zero heat.
+# Witness only: never votes, never enters state/thresholds/P-3/gate/
+# header; failed fetch renders honest "unavailable", never blocks.
+MIROVA_VOLCANO_ID = "332010"
+MIROVA_STALE_HOURS = 12
+MIROVA_SENSORS = ("VIIRS", "VIIRS375", "MODIS")
+
+
+def fetch_mirova_vrp(now=None):
+    # Returns {sensor: {vrp_mw, pass_time, age_h}} for sensors found,
+    # or None on any failure / no Kilauea rows. Never raises.
+    try:
+        import re
+        now = now or datetime.now(timezone.utc)
+        r = requests.get("https://www.mirovaweb.it/",
+                         headers={"User-Agent": "Mozilla/5.0"}, timeout=20)
+        r.raise_for_status()
+        out = {}
+        pat = re.compile(
+            r'"name":"Kilauea","vrp":([0-9.]+),"color":"[^"]*","size":[0-9.]+,'
+            r'"sensor":"(VIIRS375|VIIRS|MODIS)","id_volc":"'
+            + MIROVA_VOLCANO_ID + r'","time":"([^"]+)"')
+        for vrp, sensor, tstr in pat.findall(r.text):
+            try:
+                t = datetime.strptime(tstr, "%d-%b-%Y %H:%M:%S").replace(
+                    tzinfo=timezone.utc)
+            except ValueError:
+                continue
+            if sensor in out and out[sensor]["pass_time"] >= t:
+                continue
+            out[sensor] = {
+                "vrp_mw": float(vrp),
+                "pass_time": t,
+                "age_h": max(0.0, (now - t).total_seconds() / 3600.0),
+            }
+        return out or None
+    except Exception as e:
+        print(f"[!] MIROVA VRP witness unavailable: {e}")
+        return None
+
+
+def _mirova_sensor_text(name, rec):
+    label = {"VIIRS": "VIIRS750"}.get(name, name)
+    if rec["vrp_mw"] <= 0:
+        return f"{label} no detection"
+    return f"{label} {rec['vrp_mw']:,.1f} MW"
+
+
+def format_mirova_witness(mirova, panel=False):
+    # One labeled witness line; unavailable/stale stated, never hidden.
+    if not mirova:
+        return ("MIROVA VRP WITNESS: unavailable (fetch failed)"
+                if panel else
+                "unavailable (fetch failed) [witness only, not voting]")
+    newest = min(mirova.values(), key=lambda r: r["age_h"])
+    stale = " STALE" if newest["age_h"] > MIROVA_STALE_HOURS else ""
+    if panel:
+        parts = [_mirova_sensor_text(n, mirova[n])
+                 for n in ("VIIRS", "MODIS") if n in mirova]
+        return (f"MIROVA VRP WITNESS: {' | '.join(parts)} | "
+                f"pass {newest['pass_time']:%H:%M UTC} "
+                f"({newest['age_h']:.1f}h old){stale}")
+    parts = []
+    for n in MIROVA_SENSORS:
+        if n in mirova:
+            rec = mirova[n]
+            parts.append(f"{_mirova_sensor_text(n, rec)} "
+                         f"@ {rec['pass_time']:%d %b %H:%M UTC} "
+                         f"({rec['age_h']:.1f}h old)")
+    return (" | ".join(parts) + stale +
+            " [MIROVA/Univ. of Turin; witness only, not voting]")
+
+
 def send_discord_alert(webhook_url, message):
     if not webhook_url:
         print("[!] DISCORD_WEBHOOK_URL secret not set. Skipping Discord dispatch.")
@@ -541,6 +625,10 @@ def run_check():
     goes_witness = fetch_goes_thermal(now)
     goes_line = format_goes_witness(goes_witness)
     goes_panel_line = format_goes_witness(goes_witness, panel=True)
+    # MIROVA VRP witness: display only, same discipline as GOES.
+    mirova_witness = fetch_mirova_vrp(now)
+    mirova_line = format_mirova_witness(mirova_witness)
+    mirova_panel_line = format_mirova_witness(mirova_witness, panel=True)
 
     # 1. Gather Telemetry across the Tri-Station Network
     station_metrics = {}
@@ -794,7 +882,8 @@ def run_check():
     yt_status = generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio,
                                          spatial_summary, latest_sensor_time,
                                          station_metrics={c: m["ratio"] for c, m in station_metrics.items()},
-                                         goes_line=goes_panel_line)
+                                         goes_line=goes_panel_line,
+                                         mirova_line=mirova_panel_line)
 
     header_block = f"\U0001f30b **{human_header}**\n" if human_header else ""
     alert_msg = (
@@ -817,6 +906,7 @@ def run_check():
         f"InSAR Pairing        : {insar_status}{insar_metrics_text}\n"
         f"Feed Health          : {feed_health}\n"
         f"GOES Thermal Witness : {goes_line}\n"
+        f"MIROVA VRP Witness   : {mirova_line}\n"
         f"Active Modalities    : {n_live}/3 (tilt/seismic/thermal)\n"
         f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"YouTube              : {yt_status}\n"
@@ -849,6 +939,7 @@ def run_check():
                               for m in modalities},
         "insar": insar_status.split(" ")[0],
         "goes": _goes_feed_health(goes_witness),
+        "mirova": _mirova_feed_health(mirova_witness),
     })
     dump_uwd_series(primary_df, station_metrics["UWD"]["src"], now)
 
@@ -1024,6 +1115,14 @@ def _feed_health_age(value):
         return round(float(value), 1) if value is not None else None
     except Exception:
         return None
+
+
+def _mirova_feed_health(mirova):
+    if not mirova:
+        return {"status": "unavailable", "age_h": None}
+    age = min(r["age_h"] for r in mirova.values())
+    return {"status": "stale" if age > MIROVA_STALE_HOURS else "live",
+            "age_h": round(age, 1)}
 
 
 def _goes_feed_health(goes):
@@ -1660,6 +1759,10 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     if d.get("goes_line"):
         axw.text(52.0, 0.9, d["goes_line"], color=MUTED, fontsize=12,
                  va="center")
+    # MIROVA VRP witness line, left of GOES on the same row.
+    if d.get("mirova_line"):
+        axw.text(1.2, 0.9, d["mirova_line"], color=MUTED, fontsize=11,
+                 va="center")
     # Ticker: hidden entirely on the first run after wiring (no predecessor
     # panel). The recovery segment is omitted when either side lacks the
     # figure, rather than showing a made-up number.
@@ -2010,7 +2113,7 @@ def _save_panel_feed(fig):
 
 def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
                     latest_time, p3_state, station_metrics, prev_panel, video_path,
-                    goes_line=None):
+                    goes_line=None, mirova_line=None):
     # Render the animated render-v2 panel (RENDER_V2_FRAMES frames) from the
     # bot's own values and assemble video_path with ffmpeg -- libx264,
     # yuv420p, 1920x1080, the same output spec as the current bot. Raises on
@@ -2071,6 +2174,7 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "cam_timestamp": cam_timestamp,
             "cam_age_min": cam_age,
             "goes_line": goes_line,
+            "mirova_line": mirova_line,
             "seismic_history": seismic_history,
             "trimaxion": _trimaxion_read(p3_state),
             "p3_overflow_status": (p3_state or {}).get("overflow_status"),
@@ -2228,7 +2332,7 @@ def _recharge_display_state(p3_state, read_number=None):
     return label
 
 
-def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None):
+def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None, mirova_line=None):
     now_utc = datetime.now(timezone.utc)
     today = now_utc.strftime("%Y-%m-%d")
     prev_panel = load_last_panel()
@@ -2243,7 +2347,7 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         render_v2_video(primary_df, state, v_net, m_net, peak_ratio,
                         spatial_summary, latest_time, p3_state,
                         station_metrics or {}, prev_panel, video_path,
-                        goes_line=goes_line)
+                        goes_line=goes_line, mirova_line=mirova_line)
 
         # Gap 1: persist this panel so the next run's ticker can show what
         # changed. Written after a successful render, before upload, so a

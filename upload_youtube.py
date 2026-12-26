@@ -8,11 +8,6 @@ def upload_alert_video(video_path, state, v_net, m_net, tremor_ratio, timestamp_
     client_id = os.environ.get("YOUTUBE_CLIENT_ID", "").strip()
     client_secret = os.environ.get("YOUTUBE_CLIENT_SECRET", "").strip()
     refresh_token = os.environ.get("YOUTUBE_REFRESH_TOKEN", "").strip()
-    print(f"--- DEBUG INFO ---")
-    print(f"Client ID length: {len(client_id)} | Starts with: '{client_id[:8]}' | Ends with: '{client_id[-20:]}'")
-    print(f"Client Secret length: {len(client_secret)} | Starts with: '{client_secret[:7]}' | Ends with: '{client_secret[-4:]}'")
-    print(f"Refresh Token length: {len(refresh_token)} | Starts with: '{refresh_token[:6]}'")
-    print(f"------------------")
 
     if not all([client_id, client_secret, refresh_token]):
         print("[!] YouTube secrets not fully configured. Skipping YouTube upload.")
