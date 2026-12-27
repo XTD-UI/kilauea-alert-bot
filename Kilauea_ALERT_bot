@@ -849,11 +849,11 @@ def run_check():
         status_emoji = "🚨"
         cycle_phase = f"Continuous isotropic tremor ({peak_ratio:.1f}x Z0 floor, Conduit Flow)"
         outlook = "Sustained conduit equilibrium; directional flow already established"
-    # RULE 7: QUIESCENT BASELINE
+    # RULE 7: QUIESCENT QUIET-STATE (State B; baseline reserved for Z0)
     else:
-        state = "State B (Return to Baseline / Standby)"
+        state = "State B (Quiet-State / Standby)"
         status_emoji = "🟢"
-        cycle_phase = f"Sub-threshold baseline recovery ({peak_ratio:.2f}x Z0)"
+        cycle_phase = f"Sub-threshold quiet-state recovery ({peak_ratio:.2f}x Z0)"
         outlook = "No acute unipolar deformation active; system quiescent"
 
     # 5. Format and Dispatch Multi-Modality Discord Card
@@ -888,7 +888,7 @@ def run_check():
     header_block = f"\U0001f30b **{human_header}**\n" if human_header else ""
     alert_msg = (
         f"{header_block}"
-        f"{status_emoji} **AUTOMATED KĪLAUEA TRI-MODALITY BNBI + INSAR MONITOR"
+        f"{status_emoji} **AUTOMATED KĪLAUEA TRI-MODALITY BNSTO + INSAR MONITOR"
         f" ({now.strftime('%Y-%m-%d %H:%M UTC')})**\n"
         f"```text\n"
         f"State Verdict        : {state}\n"
@@ -1053,7 +1053,7 @@ TRACE = "#00e676"
 TITLE_BLUE = "#64b5f6"
 
 DISCLAIMER = (
-    "EXPERIMENTAL COMPUTATIONAL MODEL (BNBI) \u2014 NOT OFFICIAL HAZARD DATA. "
+    "EXPERIMENTAL BNSTO (BASELINE-NORMALIZED STATE-TRANSITION OPERATOR) \u2014 NOT OFFICIAL HAZARD DATA. "
     "SOURCE: USGS HVO"
 )
 
@@ -1937,7 +1937,7 @@ def _draw_trimaxion_strip(fig, d, trace_frac):
         (0.2, 0.15), 99.6, 9.7,
         boxstyle="round,pad=0.12,rounding_size=0.45",
         facecolor=PANEL, edgecolor="#ffb74d", lw=2.2, alpha=0.97))
-    axtx.text(1.6, 9.25, "TRIMAXION READ \u2014 FORECAST LAYER",
+    axtx.text(1.6, 9.25, "BNSTO READ \u2014 FORECAST LAYER",
               color="#ffb74d", fontsize=16, weight="bold", va="center",
               alpha=reveal)
     axtx.text(98.4, 9.25,
@@ -1946,7 +1946,7 @@ def _draw_trimaxion_strip(fig, d, trace_frac):
               color=MUTED, fontsize=12, va="center", ha="right",
               alpha=reveal)
     if not read or read.get("latest") is None or not read.get("spend"):
-        axtx.text(50, 4.6, "TRIMAXION READ UNAVAILABLE \u2014 no P-3 state",
+        axtx.text(50, 4.6, "BNSTO READ UNAVAILABLE \u2014 no P-3 state",
                   color=MUTED, fontsize=15, weight="bold", ha="center",
                   va="center")
         return
@@ -2322,7 +2322,7 @@ def _recharge_display_state(p3_state, read_number=None):
     # Honest title/state wording for a recharge video, built
     # only from p3_state figures HVO published. Degrades clause by
     # clause; never invents an episode or a recovery number.
-    label = "State B Recharge"
+    label = "State B Quiet-State Recharge"
     try:
         if p3_state:
             ep = p3_state.get("cycle_episode")
