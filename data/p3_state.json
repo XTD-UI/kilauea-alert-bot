@@ -6,11 +6,11 @@
   "threshold_urad": 13.97,
   "latest_reinflation_urad": 14.5,
   "reinflation_asof": "2026-12-27",
-  "status": "RECHARGING",
+  "status": "OVERFLOWS",
   "detection_time_utc": null,
-  "updated_utc": "2026-12-27T19:50:58Z",
-  "alert_level": "ADVISORY",
-  "alert_color": "YELLOW",
+  "updated_utc": "2026-12-28T12:51:44Z",
+  "alert_level": "WATCH",
+  "alert_color": "ORANGE",
   "hvo_asof_utc": "2026-12-27T19:10:00Z",
   "forecast_window": "Dec 28–Jan 2",
   "prev_episode_ended": "2026-12-14",
@@ -67,5 +67,8 @@
       "date": "2026-12-27",
       "urad": 14.5
     }
-  ]
+  ],
+  "first_overflow_utc": "2026-12-28T06:14:00Z",
+  "overflow_since": "2026-12-27",
+  "overflow_status": "intermittent"
 }
