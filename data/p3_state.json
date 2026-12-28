@@ -1,74 +1,23 @@
 {
   "version": 2,
-  "cycle_episode": 59,
-  "reference_spend_urad": 15.7,
+  "cycle_episode": 60,
+  "reference_spend_urad": null,
   "threshold_fraction": 0.89,
-  "threshold_urad": 13.97,
-  "latest_reinflation_urad": 14.5,
-  "reinflation_asof": "2026-12-27",
-  "status": "SCORED",
+  "threshold_urad": null,
+  "latest_reinflation_urad": null,
+  "reinflation_asof": null,
+  "status": "RECHARGING",
   "detection_time_utc": null,
-  "updated_utc": "2026-12-28T17:54:18Z",
-  "alert_level": "WATCH",
-  "alert_color": "ORANGE",
+  "updated_utc": "2026-12-28T18:51:47Z",
+  "alert_level": "ADVISORY",
+  "alert_color": "YELLOW",
   "hvo_asof_utc": "2026-12-27T19:10:00Z",
-  "forecast_window": "Dec 28–Jan 2",
-  "prev_episode_ended": "2026-12-14",
-  "reinflation_history": [
-    {
-      "date": "2026-12-14",
-      "urad": 2.0
-    },
-    {
-      "date": "2026-12-15",
-      "urad": 3.8
-    },
-    {
-      "date": "2026-12-16",
-      "urad": 4.9
-    },
-    {
-      "date": "2026-12-18",
-      "urad": 6.9
-    },
-    {
-      "date": "2026-12-19",
-      "urad": 7.8
-    },
-    {
-      "date": "2026-12-20",
-      "urad": 8.9
-    },
-    {
-      "date": "2026-12-21",
-      "urad": 9.5
-    },
-    {
-      "date": "2026-12-22",
-      "urad": 10.4
-    },
-    {
-      "date": "2026-12-23",
-      "urad": 11.6
-    },
-    {
-      "date": "2026-12-24",
-      "urad": 12.4
-    },
-    {
-      "date": "2026-12-25",
-      "urad": 13.0
-    },
-    {
-      "date": "2026-12-26",
-      "urad": 13.9
-    },
-    {
-      "date": "2026-12-27",
-      "urad": 14.5
-    }
-  ],
-  "first_overflow_utc": "2026-12-28T06:14:00Z",
-  "overflow_since": "2026-12-27",
-  "overflow_status": "intermittent"
+  "forecast_window": null,
+  "prev_episode_ended": "2026-12-28",
+  "reinflation_history": [],
+  "first_overflow_utc": null,
+  "overflow_since": null,
+  "overflow_status": "none",
+  "continuous_overflows_utc": null,
+  "onset_hvo_stated_utc": null
 }
