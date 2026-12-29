@@ -2287,6 +2287,85 @@ def _draw_p4_strip(fig, d, trace_frac):
               alpha=reveal)
 
 
+def _bnsto_pending_read(d):
+    # BNSTO read when a P-3 figure is pending at cycle start (spend
+    # and/or HVO recovery not yet published, or no P-3 state at all).
+    # The operator quantities and P-4 state are live on every posted
+    # read, so the forecast layer renders those and names the missing
+    # figure honestly instead of blanking as UNAVAILABLE. Pure text
+    # assembly from d; no figure is invented, arming still waits on
+    # the HVO recovery number exactly as frozen.
+    read = d.get("trimaxion") or {}
+    latest, spend, thresh = (read.get("latest"), read.get("spend"),
+                             read.get("thresh"))
+    ep = d.get("p3_cycle_episode")
+    if latest is not None:
+        offset_value = f"{latest:.1f} \u00b5rad"
+        offset_subs = ["HVO spend figure pending",
+                       "offset shown; fraction waits"]
+    elif spend:
+        offset_value = "\u2014 pending"
+        offset_subs = [
+            (f"Ep {ep} spend {spend:.1f} \u00b5rad" if ep
+             else f"spend {spend:.1f} \u00b5rad")
+            + (f" \u00b7 line {thresh:.1f}" if thresh else ""),
+            "HVO recovery figure pending"]
+    else:
+        offset_value = "\u2014 pending"
+        offset_subs = ["HVO spend + recovery pending",
+                       "offset waits on HVO figures"]
+    v_net, m_net = d.get("v_net"), d.get("m_net")
+    peak = d.get("peak_ratio")
+    operator_value = (f"V {v_net:+.4f}" if isinstance(v_net, (int, float))
+                      else "\u2014 pending")
+    operator_subs = [
+        " \u00b7 ".join(
+            ([f"M {m_net:.4f}"] if isinstance(m_net, (int, float)) else [])
+            + ([f"tremor {peak:.1f}\u00d7"]
+               if isinstance(peak, (int, float)) else []))
+        or "operator quantities pending",
+        (f"State {d['state_code']} \u00b7 {d.get('state_label') or ''}"
+         .strip(" \u00b7") if d.get("state_code")
+         else "operator state pending")]
+    p4 = d.get("p4_read") or {}
+    if p4:
+        met = [k for k in ("overflow", "thermal", "bottleneck", "breath")
+               if (p4.get("conditions") or {}).get(k)]
+        p4_value = p4.get("status") or "NOT ARMED"
+        p4_subs = [f"{p4.get('n_conditions', len(met))}/4 conditions"
+                   + (f" \u00b7 {', '.join(met)} lit" if met
+                      else " \u00b7 none lit"),
+                   "armed + any 2 \u2192 onset \u226412h"]
+    else:
+        p4_value = "\u2014 pending"
+        p4_subs = ["P-4 read pending this run",
+                   "operator read above still live"]
+    if not read:
+        pending = "P-3 state figures pending \u2014 operator + P-4 live above."
+    elif latest is None and spend:
+        pending = ("HVO recovery figure pending \u2014 "
+                   "operator + P-4 live above.")
+    elif latest is not None and not spend:
+        pending = "HVO spend figure pending \u2014 operator + P-4 live above."
+    else:
+        pending = "HVO figures pending \u2014 operator + P-4 live above."
+    return {
+        "cards": [
+            ("ROTOR 1 \u00b7 OFFSET", "#64b5f6", offset_value,
+             offset_subs),
+            ("ROTOR 2 \u00b7 OPERATOR", "#00e676", operator_value,
+             operator_subs),
+            ("ROTOR 3 \u00b7 P-4 TRANSITION", "#ffb74d", p4_value,
+             p4_subs),
+        ],
+        "pending_line": pending,
+        "status": (read.get("status") or d.get("p3_status")
+                   or d.get("state_code") or "--"),
+        "prev_ended": read.get("prev_ended"),
+        "overflow_status": read.get("overflow_status"),
+    }
+
+
 def _draw_trimaxion_strip(fig, d, trace_frac):
     import matplotlib.dates as mdates
     from matplotlib.patches import FancyBboxPatch
@@ -2303,47 +2382,53 @@ def _draw_trimaxion_strip(fig, d, trace_frac):
     axtx.text(1.6, 9.25, "BNSTO READ \u2014 FORECAST LAYER",
               color="#ffb74d", fontsize=16, weight="bold", va="center",
               alpha=reveal)
+    # Pending P-3 figure (cycle start) never blanks the layer: the
+    # operator + P-4 read renders with the missing figure named.
+    pending = (not read or read.get("latest") is None
+               or not read.get("spend"))
+    fallback = _bnsto_pending_read(d) if pending else None
     axtx.text(98.4, 9.25,
-              "n=1 cycle \u00b7 no measured probabilities \u00b7 "
-              "P-3 tripwire above is official",
+              ("operator + P-4 live \u00b7 HVO figure pending"
+               if pending else
+               "n=1 cycle \u00b7 no measured probabilities \u00b7 "
+               "P-3 tripwire above is official"),
               color=MUTED, fontsize=12, va="center", ha="right",
               alpha=reveal)
-    if not read or read.get("latest") is None or not read.get("spend"):
-        axtx.text(50, 4.6, "BNSTO READ UNAVAILABLE \u2014 no P-3 state",
-                  color=MUTED, fontsize=15, weight="bold", ha="center",
-                  va="center")
-        return
-    latest, spend, thresh = read["latest"], read["spend"], read["thresh"]
-    rates, days, rng = read["rates"], read["days"], read["days_range"]
-    remaining = (thresh - latest) if thresh is not None else None
-    cards = [
-        ("ROTOR 1 \u00b7 OFFSET", "#64b5f6", f"{latest:.1f} \u00b5rad",
-         [f"{latest / spend:.2f} of spend"
-          + (f" \u00b7 {latest / thresh:.0%} to P-3 line" if thresh else ""),
-          f"{remaining:.1f} \u00b5rad remaining" if remaining is not None
-          else ""]),
-        ("ROTOR 2 \u00b7 VELOCITY", "#00e676",
-         (f"{rates.get('recent3', rates.get('overall', 0)):.2f} \u00b5rad/day"
-          if rates else "\u2014 pending"),
-         ([f"recent 3-day rate",
-           " \u00b7 ".join(
-               ([f"{rates['overall']:.2f} overall"] if "overall" in rates
-                else [])
-               + ([f"{rates['last1']:.2f} last day"] if "last1" in rates
-                  else []))
-           + (" \u2014 easing" if rates.get("last1", 9e9)
-              < rates.get("recent3", 0) else "")]
-          if rates else
-          ["re-inflation history not in state yet",
-           "velocity never invented"])),
-        ("ROTOR 3 \u00b7 TRANSITION", "#ffb74d",
-         (f"~{days:.0f} days" if days else "\u2014 pending"),
-         ([f"to P-3 line at recent velocity",
-           f"range {int(rng[0])}\u2013{-int(-rng[1] // 1)} days by rate chosen"]
-          if days and rng else
-          ["days-to-line waits on velocity",
-           "tripwire above still rules"])),
-    ]
+    if pending:
+        cards = fallback["cards"]
+    else:
+        latest, spend, thresh = (read["latest"], read["spend"],
+                                 read["thresh"])
+        rates, days, rng = read["rates"], read["days"], read["days_range"]
+        remaining = (thresh - latest) if thresh is not None else None
+        cards = [
+            ("ROTOR 1 \u00b7 OFFSET", "#64b5f6", f"{latest:.1f} \u00b5rad",
+             [f"{latest / spend:.2f} of spend"
+              + (f" \u00b7 {latest / thresh:.0%} to P-3 line" if thresh else ""),
+              f"{remaining:.1f} \u00b5rad remaining" if remaining is not None
+              else ""]),
+            ("ROTOR 2 \u00b7 VELOCITY", "#00e676",
+             (f"{rates.get('recent3', rates.get('overall', 0)):.2f} \u00b5rad/day"
+              if rates else "\u2014 pending"),
+             ([f"recent 3-day rate",
+               " \u00b7 ".join(
+                   ([f"{rates['overall']:.2f} overall"] if "overall" in rates
+                    else [])
+                   + ([f"{rates['last1']:.2f} last day"] if "last1" in rates
+                      else []))
+               + (" \u2014 easing" if rates.get("last1", 9e9)
+                  < rates.get("recent3", 0) else "")]
+              if rates else
+              ["re-inflation history not in state yet",
+               "velocity never invented"])),
+            ("ROTOR 3 \u00b7 TRANSITION", "#ffb74d",
+             (f"~{days:.0f} days" if days else "\u2014 pending"),
+             ([f"to P-3 line at recent velocity",
+               f"range {int(rng[0])}\u2013{-int(-rng[1] // 1)} days by rate chosen"]
+              if days and rng else
+              ["days-to-line waits on velocity",
+               "tripwire above still rules"])),
+        ]
     for i, (label, color, value, subs) in enumerate(cards):
         x0 = 1.4 + i * 33.0
         axtx.add_patch(FancyBboxPatch(
@@ -2359,6 +2444,59 @@ def _draw_trimaxion_strip(fig, d, trace_frac):
                 axtx.text(x0 + 15.6, 6.28 - j * 0.55, sub, color=MUTED,
                           fontsize=11.5, ha="center", va="center",
                           alpha=reveal)
+    if pending:
+        # Lower band: honest pending line + state/next-state read from
+        # what is live (P-3 status when carried, operator state and
+        # P-4 above regardless). No recovery value invented.
+        axtx.text(1.6, 4.85, "PENDING FIGURE \u00b7 HONEST WAIT",
+                  color=MUTED, fontsize=12, weight="bold", va="center",
+                  alpha=reveal)
+        axtx.text(1.6, 4.0, fallback["pending_line"], color=TEXT,
+                  fontsize=13.5, weight="bold", va="center",
+                  alpha=reveal)
+        axtx.text(1.6, 3.1,
+                  "No recovery value invented; P-3/P-4 arming waits "
+                  "on the HVO figure.", color=MUTED, fontsize=12,
+                  va="center", alpha=reveal)
+        axtx.text(1.6, 2.2,
+                  "Velocity and days-to-line render when dated HVO "
+                  "re-inflation figures land.", color=MUTED,
+                  fontsize=12, va="center", alpha=reveal)
+        status = str(fallback["status"]).upper()
+        axtx.text(62.5, 4.85, "STATE + DWELL", color=MUTED, fontsize=12,
+                  weight="bold", va="center", alpha=reveal)
+        axtx.text(62.5, 4.05, status, color="#ffb74d", fontsize=19,
+                  weight="bold", va="center", alpha=reveal)
+        ended = None
+        try:
+            ended = datetime.strptime(
+                str(fallback["prev_ended"])[:10], "%Y-%m-%d").date()
+        except Exception:
+            ended = None
+        if ended:
+            axtx.text(62.5, 3.35, f"prev episode ended {ended:%b %d}",
+                      color=MUTED, fontsize=11.5, va="center",
+                      alpha=reveal)
+        axtx.text(62.5, 2.55, "NEXT-STATE READ \u00b7 odds language only",
+                  color=MUTED, fontsize=12, weight="bold", va="center",
+                  alpha=reveal)
+        if status == "FOUNTAINING":
+            lines = [("#ff5252", "Fountaining \u2014 HVO announced")]
+        elif fallback["overflow_status"] in ("intermittent",
+                                             "continuous"):
+            lines = [("#ffb74d", "First overflows \u2014 underway"),
+                     ("#ff5252", "Fountaining \u2014 watch")]
+        else:
+            lines = [("#00e676", "Stay recharging \u2014 favored"),
+                     ("#ffb74d", "First overflows \u2014 watch"),
+                     ("#ff5252", "Fountaining \u2014 not yet")]
+        for j, (color, line) in enumerate(lines):
+            axtx.scatter([63.3], [1.85 - j * 0.62], s=110, color=color,
+                         alpha=reveal, clip_on=False)
+            axtx.text(64.6, 1.85 - j * 0.62, line, color=TEXT,
+                      fontsize=13, weight="bold", va="center",
+                      alpha=reveal)
+        return
     # projection mini-chart: same real series, dashed rays = rate
     # projections, labeled illustrative. No history = single honest point.
     axp = fig.add_axes([0.035, 0.068, 0.545, 0.125])
