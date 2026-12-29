@@ -878,12 +878,27 @@ def run_check():
 
     p3_block = f"{p3_strip}\n" if p3_strip else ""
 
+    # P-4 (frozen 2026-12-28): evaluate on this posted read, before the
+    # panel/card so both carry the same read. Persisted only after the
+    # Discord dispatch lands (below), beside record_feed_health.
+    p4_read, p4_new_state = None, None
+    try:
+        p4_read, p4_new_state = evaluate_p4(
+            now, p3_state, state, v_net, peak_ratio,
+            goes_witness, mirova_witness, primary_df)
+        print(f"[+] P-4: {format_p4_line(p4_read)}")
+    except Exception as e:
+        print(f"[!] P-4 evaluation failed (post unaffected): {e}")
+    p4_line = format_p4_line(p4_read)
+    p4_block = f"{p4_line}\n" if p4_line else ""
+
     # Video first: the Discord post reports the YouTube upload status below
     yt_status = generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio,
                                          spatial_summary, latest_sensor_time,
                                          station_metrics={c: m["ratio"] for c, m in station_metrics.items()},
                                          goes_line=goes_panel_line,
-                                         mirova_line=mirova_panel_line)
+                                         mirova_line=mirova_panel_line,
+                                         p4_read=p4_read)
 
     header_block = f"\U0001f30b **{human_header}**\n" if human_header else ""
     alert_msg = (
@@ -911,6 +926,7 @@ def run_check():
         f"Host                 : GitHub Actions (Automated 24/7)\n"
         f"YouTube              : {yt_status}\n"
         f"{p3_block}"
+        f"{p4_block}"
         f"```"
     )
     send_discord_alert(DISCORD_WEBHOOK_URL, alert_msg)
@@ -929,6 +945,8 @@ def run_check():
     # no state, vote, threshold, P-3, gate, card, or panel change.
     # Cam and seismic-history witnesses are fetched inside the
     # render and are not in v1 rows.
+    if p4_new_state is not None:
+        persist_p4(p4_new_state)
     record_feed_health({
         "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
         "outcome": "posted",
@@ -1193,12 +1211,301 @@ def save_last_panel(time_str, v_net, m_net, peak_ratio, recovery_frac,
         existing_log = _read_last_panel_raw().get("feed_health_log")
         if isinstance(existing_log, list):
             payload["feed_health_log"] = existing_log
+        # P-4 state rides in this file too (2026-12-28); a panel save
+        # must never wipe the declaration record.
+        existing_p4 = _read_last_panel_raw().get("p4_state")
+        if isinstance(existing_p4, dict):
+            payload["p4_state"] = existing_p4
         path = _last_panel_path()
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(payload, fh)
     except Exception as e:
         print(f"[!] last_panel write failed (ticker will hide next run): {e}")
+
+
+# ---------------------------------------------------------------------------
+# P-4 -- Kilauea Episode Onset Declaration (BNSTO operator).
+# FROZEN 2026-12-28 14:12 MST on Tod Kizer's word
+# (P4-FROZEN-2026-12-28.md, SHA-256 d94a80eb50355a0031cd1159cf7ec2504
+# 0813ecb20c8512a7ff1f47b2716f84e). First scored cycle Episode 60.
+# ARM: HVO-published recovery >= 0.89 x previous deflation.
+# DECLARE onset <=12h while armed at first posted Runner read where
+# >=2 of {overflow, thermal, bottleneck, breath} hold across that read
+# and the immediately preceding posted read. One declaration per cycle.
+# P-3 untouched, parallel record. Criteria never change inside a cycle.
+# State persists as "p4_state" inside data/last_panel.json -- the file
+# the workflow archive step already commits each run (same road as the
+# feed-health log), so no workflow change is needed. Stand-down runs
+# are not reads: they neither declare nor break consecutiveness, and
+# evaluate_p4() is only called on the posted path. Missing/stale
+# witness = condition not met, never blocking. Never raises into the
+# post path: any failure returns a display-only unavailable read and
+# persists nothing, so a wiring fault can never fabricate a declaration.
+P4_ARM_FRACTION = 0.89
+P4_DECLARE_WINDOW_HOURS = 12.0
+P4_THERMAL_MW = 40.0
+P4_TREMOR_X = 10.0
+P4_BREATH_TROUGH_HOURS = 36.0
+P4_BREATH_SLOPE_URAD_DAY = 0.4
+P4_CONDITIONS = ("overflow", "thermal", "bottleneck", "breath")
+
+
+def _p4_parse_time(value):
+    # ISO / "YYYY-MM-DD HH:MM UTC" / date -> aware UTC datetime or None.
+    if not value:
+        return None
+    try:
+        text = str(value).strip().replace(" UTC", "Z")
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _p4_breath(primary_df, now):
+    # Condition (iv): tilt trough (local minimum in the Runner tilt
+    # series) within 36h before the read, and 6h tilt slope ending at
+    # the read > +0.4 urad/day (least squares over the final 6h).
+    try:
+        times = [t.to_pydatetime() if hasattr(t, "to_pydatetime") else t
+                 for t in pd.to_datetime(primary_df["timestamp_utc"])]
+        times = [t.replace(tzinfo=timezone.utc) if t.tzinfo is None
+                 else t.astimezone(timezone.utc) for t in times]
+        tilt = [float(v) for v in primary_df["tilt_urad"]]
+        pairs = sorted((t, v) for t, v in zip(times, tilt)
+                       if v == v and t <= now)  # drop NaN / future
+        if len(pairs) < 5:
+            return False
+        # 6h slope ending at the read (last sample at or before now).
+        end = pairs[-1][0]
+        window = [(t, v) for t, v in pairs
+                  if (end - t).total_seconds() <= 6 * 3600]
+        if len(window) < 2:
+            return False
+        span_h = (window[-1][0] - window[0][0]).total_seconds() / 3600.0
+        if span_h <= 0:
+            return False
+        xs = np.array([(t - window[0][0]).total_seconds() / 86400.0
+                       for t, _ in window])
+        ys = np.array([v for _, v in window])
+        slope = float(np.polyfit(xs, ys, 1)[0]) if len(window) > 2 \
+            else float((ys[-1] - ys[0]) / xs[-1])
+        if slope <= P4_BREATH_SLOPE_URAD_DAY:
+            return False
+        # Trough: sample no higher than its +-4-sample neighbourhood,
+        # strictly below at least one neighbour, within 36h before read.
+        vals = [v for _, v in pairs]
+        for i, (t, v) in enumerate(pairs):
+            if (now - t).total_seconds() > P4_BREATH_TROUGH_HOURS * 3600:
+                continue
+            lo, hi = max(0, i - 4), min(len(vals), i + 5)
+            neigh = vals[lo:hi]
+            if v <= min(neigh) and v < max(neigh):
+                return True
+        return False
+    except Exception:
+        return False
+
+
+def _p4_conditions(now, p3_state, state, v_net, peak_ratio, prev_read,
+                   goes_witness, mirova_witness, primary_df):
+    # The four frozen conditions on THIS read. Missing/stale = not met.
+    cond = {k: False for k in P4_CONDITIONS}
+    onset = _p4_parse_time((p3_state or {}).get("onset_hvo_stated_utc"))
+    # (i) Overflow: HVO-reported first/intermittent precursory overflow,
+    # HVO-stated time at or before the read (and before onset).
+    if p3_state:
+        of_time = (_p4_parse_time(p3_state.get("first_overflow_utc"))
+                   or _p4_parse_time(p3_state.get("overflow_since")))
+        status = str(p3_state.get("overflow_status") or "").lower()
+        if of_time is not None and of_time <= now:
+            if onset is None or of_time < onset:
+                cond["overflow"] = True
+        elif status in ("intermittent", "continuous") and onset is None:
+            # HVO status carried in state with no parseable time: the
+            # capture job only writes it from HVO text, at/before now.
+            cond["overflow"] = True
+    # (ii) Thermal: MIROVA VIIRS750/MODIS >= 40 MW on newest pass
+    # carried (stale pass = not met), or GOES fire pixels > 0.
+    if mirova_witness:
+        for sensor in ("VIIRS", "MODIS"):
+            rec = mirova_witness.get(sensor)
+            if (rec and rec.get("vrp_mw", 0) >= P4_THERMAL_MW
+                    and rec.get("age_h", 999) <= MIROVA_STALE_HOURS):
+                cond["thermal"] = True
+    if (goes_witness and goes_witness.get("fire_px", 0) > 0
+            and goes_witness.get("age_min", 999) <= GOES_STALE_MINUTES):
+        cond["thermal"] = True
+    if onset is not None and onset <= now:
+        cond["thermal"] = False  # witness must precede onset
+    # (iii) Bottleneck: state P-1, or tremor >= 10x with V lower than
+    # the immediately preceding posted read.
+    if str(state or "").startswith("State P-1"):
+        cond["bottleneck"] = True
+    elif (peak_ratio is not None and peak_ratio >= P4_TREMOR_X
+            and prev_read and prev_read.get("v_net") is not None
+            and v_net is not None and v_net < prev_read["v_net"]):
+        cond["bottleneck"] = True
+    # (iv) Breath-phase trough-rising.
+    cond["breath"] = _p4_breath(primary_df, now)
+    return cond
+
+
+def _p4_scoreboard(prior_cycles):
+    # Molchan tau/nu over scored cycles only. tau: alarm-time fraction
+    # (12h declaration window per declared cycle over cycle span when
+    # both bounds are known); nu: miss rate. Honest None when unknowable.
+    scored = [c for c in prior_cycles if c.get("outcome") in
+              ("hit", "false_alarm", "miss")]
+    if not scored:
+        return {"scored": 0, "hits": 0, "misses": 0, "false_alarms": 0,
+                "tau": None, "nu": None}
+    hits = sum(1 for c in scored if c["outcome"] == "hit")
+    misses = sum(1 for c in scored if c["outcome"] == "miss")
+    fas = sum(1 for c in scored if c["outcome"] == "false_alarm")
+    alarm_h = span_h = 0.0
+    for c in scored:
+        start = _p4_parse_time(c.get("cycle_start_utc"))
+        onset = _p4_parse_time(c.get("onset_utc"))
+        if start and onset and onset > start:
+            span_h += (onset - start).total_seconds() / 3600.0
+            if c.get("declaration_utc"):
+                alarm_h += P4_DECLARE_WINDOW_HOURS
+    return {"scored": len(scored), "hits": hits, "misses": misses,
+            "false_alarms": fas,
+            "tau": (alarm_h / span_h) if span_h > 0 else None,
+            "nu": (misses / len(scored)) if scored else None}
+
+
+def evaluate_p4(now, p3_state, state, v_net, peak_ratio,
+                goes_witness, mirova_witness, primary_df, prior=None):
+    # Pure-ish evaluation for one posted read. prior = persisted
+    # p4_state dict (or None to load from last_panel.json). Returns
+    # (read, new_state): read is display/scoring fields for panel+card;
+    # new_state is what persist_p4() writes after the post lands.
+    if prior is None:
+        prior = _read_last_panel_raw().get("p4_state")
+    if not isinstance(prior, dict):
+        prior = {}
+    ep = (p3_state or {}).get("cycle_episode")
+    cycles = prior.get("cycles") if isinstance(prior.get("cycles"), list) else []
+    cur = prior.get("current") if isinstance(prior.get("current"), dict) else {}
+    # Cycle rollover: archive the finished cycle, start clean.
+    if cur.get("cycle_episode") is not None and ep is not None \
+            and cur.get("cycle_episode") != ep:
+        if cur.get("outcome") in ("hit", "false_alarm", "miss"):
+            cycles = cycles + [cur]
+        cur = {}
+    if not cur:
+        cur = {"cycle_episode": ep,
+               "cycle_start_utc": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "armed_since_utc": None, "declaration_utc": None,
+               "declaration_conditions": None, "onset_utc": None,
+               "outcome": None, "prev_read": None}
+    cur["cycle_episode"] = ep
+    onset = _p4_parse_time((p3_state or {}).get("onset_hvo_stated_utc"))
+    if onset is not None:
+        cur["onset_utc"] = onset.strftime("%Y-%m-%dT%H:%M:%SZ")
+    # ARM (recovery-only; no substitute figure when spend unpublished).
+    latest = _state_float(p3_state, "latest_reinflation_urad")
+    spend = _state_float(p3_state, "reference_spend_urad")
+    armed = bool(latest is not None and spend
+                 and latest >= P4_ARM_FRACTION * spend)
+    if armed and not cur.get("armed_since_utc"):
+        cur["armed_since_utc"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    prev_read = cur.get("prev_read") if isinstance(
+        cur.get("prev_read"), dict) else None
+    cond = _p4_conditions(now, p3_state, state, v_net, peak_ratio,
+                          prev_read, goes_witness, mirova_witness,
+                          primary_df)
+    prev_cond = (prev_read or {}).get("conditions") or {}
+    window = {k: bool(cond.get(k) or prev_cond.get(k))
+              for k in P4_CONDITIONS}
+    n_window = sum(1 for v in window.values() if v)
+    declared_now = False
+    # DECLARE: armed, undeclared, onset not already past, >=2 in window.
+    if (armed and not cur.get("declaration_utc")
+            and not (onset is not None and onset <= now)
+            and n_window >= 2):
+        cur["declaration_utc"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cur["declaration_conditions"] = [k for k in P4_CONDITIONS
+                                         if window[k]]
+        declared_now = True
+    # Scoring resolution (one outcome per cycle, never re-sliced).
+    decl = _p4_parse_time(cur.get("declaration_utc"))
+    if cur.get("outcome") is None:
+        if onset is not None and onset <= now:
+            if decl is not None and \
+                    (onset - decl).total_seconds() <= \
+                    P4_DECLARE_WINDOW_HOURS * 3600 and onset >= decl:
+                cur["outcome"] = "hit"
+            elif decl is not None:
+                cur["outcome"] = "false_alarm"
+            else:
+                cur["outcome"] = "miss"
+        elif decl is not None and \
+                (now - decl).total_seconds() > \
+                P4_DECLARE_WINDOW_HOURS * 3600:
+            cur["outcome"] = "false_alarm"
+    cur["prev_read"] = {
+        "ts": now.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "v_net": v_net, "conditions": cond}
+    new_state = {"version": 1, "frozen": "2026-12-28",
+                 "current": cur, "cycles": cycles,
+                 "scoreboard": _p4_scoreboard(
+                     cycles + ([cur] if cur.get("outcome") else []))}
+    if cur.get("declaration_utc"):
+        status = "DECLARED"
+    elif armed:
+        status = "ARMED"
+    else:
+        status = "NOT ARMED"
+    read = {"status": status, "armed": armed, "declared_now": declared_now,
+            "declaration_utc": cur.get("declaration_utc"),
+            "armed_since_utc": cur.get("armed_since_utc"),
+            "conditions": window, "conditions_this_read": cond,
+            "n_conditions": n_window, "outcome": cur.get("outcome"),
+            "cycle_episode": ep, "scoreboard": new_state["scoreboard"]}
+    return read, new_state
+
+
+def persist_p4(new_state):
+    # Write p4_state into data/last_panel.json, preserving every other
+    # key. Called only after the post lands, so a failed post can never
+    # leave a declaration the panel/card never carried. Never raises.
+    try:
+        raw = _read_last_panel_raw()
+        raw["p4_state"] = new_state
+        path = _last_panel_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(raw, fh)
+    except Exception as e:
+        print(f"[!] p4_state write failed (declaration not persisted): {e}")
+
+
+def format_p4_line(read):
+    # One Discord-card line. Lamps: [x] met in window, [ ] not met.
+    if not read:
+        return None
+    lamps = " ".join(
+        f"[{'x' if read['conditions'].get(k) else ' '}] {k}"
+        for k in P4_CONDITIONS)
+    ep = read.get("cycle_episode")
+    line = f"P-4 \u00b7 Ep {ep} \u00b7 {read['status']}"
+    if read.get("declaration_utc"):
+        line += f" {read['declaration_utc']} (onset \u226412h)"
+    line += f" \u00b7 {read['n_conditions']}/4 conditions \u00b7 {lamps}"
+    if read.get("outcome"):
+        line += f" \u00b7 outcome {read['outcome']}"
+    sb = read.get("scoreboard") or {}
+    if sb.get("scored"):
+        line += (f" \u00b7 scored {sb['scored']}: {sb['hits']}H/"
+                 f"{sb['misses']}M/{sb['false_alarms']}FA")
+    return line
 
 
 def fetch_crater_cam(workdir):
@@ -1789,6 +2096,7 @@ def draw_frame(d, times, tilt, trace_frac, v_disp, fill_disp, pulse):
     # 2026-11-25); this band only renders it: two condition gates with
     # lamps, styled like the rotors below.
     _draw_p3_bridge(fig, d, trace_frac)
+    _draw_p4_strip(fig, d, trace_frac)
 
     # ---- Trimaxion strip (forecast layer, display only) -------------------
     # Tod's ruling 2026-12-22: both readings side by side in the panel.
@@ -1884,7 +2192,7 @@ def _trimaxion_read(p3_state):
 def _draw_p3_bridge(fig, d, trace_frac):
     from matplotlib.patches import FancyBboxPatch
     reveal = float(np.clip((trace_frac - 0.05) / 0.55, 0.0, 1.0))
-    axbr = fig.add_axes([0.012, 0.327, 0.976, 0.024])
+    axbr = fig.add_axes([0.012, 0.331, 0.976, 0.021])
     axbr.set_xlim(0, 100)
     axbr.set_ylim(0, 10)
     axbr.axis("off")
@@ -1924,12 +2232,67 @@ def _draw_p3_bridge(fig, d, trace_frac):
               alpha=reveal)
 
 
+def _draw_p4_strip(fig, d, trace_frac):
+    # P-4 band beside the P-3 bridge (frozen 2026-12-28): ARMED /
+    # DECLARED status + four condition lamps (window = this read and
+    # the immediately preceding posted read). Display of the frozen
+    # rule only; evaluation lives in evaluate_p4().
+    from matplotlib.patches import FancyBboxPatch
+    reveal = float(np.clip((trace_frac - 0.05) / 0.55, 0.0, 1.0))
+    axp4 = fig.add_axes([0.012, 0.305, 0.976, 0.021])
+    axp4.set_xlim(0, 100)
+    axp4.set_ylim(0, 10)
+    axp4.axis("off")
+    read = d.get("p4_read")
+    axp4.text(0.4, 5.0, "P-4 BNSTO \u00b7 FROZEN 12-28",
+              color="#64b5f6", fontsize=12.5, weight="bold", va="center",
+              alpha=reveal)
+    if not read:
+        axp4.text(99.6, 5.0, "P-4 read unavailable this run",
+                  color=MUTED, fontsize=11.5, va="center", ha="right",
+                  alpha=reveal)
+        return
+    status = read.get("status") or "NOT ARMED"
+    status_color = {"DECLARED": "#ff5252", "ARMED": "#ffb74d"}.get(
+        status, MUTED)
+    label = status
+    if read.get("declaration_utc"):
+        label += f" {read['declaration_utc'][5:16].replace('T', ' ')} UTC"
+    axp4.add_patch(FancyBboxPatch(
+        (20.0, 0.7), 21.0, 8.6,
+        boxstyle="round,pad=0.08,rounding_size=1.6",
+        facecolor="#12151c", edgecolor=status_color, lw=1.8,
+        alpha=reveal))
+    axp4.scatter([22.2], [5.0], s=170,
+                 color=status_color if status != "NOT ARMED" else "#232833",
+                 edgecolor=status_color, linewidth=1.8, alpha=reveal,
+                 clip_on=False, zorder=5)
+    axp4.text(24.2, 5.0, label, color=TEXT, fontsize=12,
+              weight="bold", va="center", alpha=reveal)
+    lamps = [("overflow", "OVERFLOW"), ("thermal", "THERMAL"),
+             ("bottleneck", "BOTTLENECK"), ("breath", "BREATH")]
+    for i, (key, name) in enumerate(lamps):
+        x0 = 42.5 + i * 10.6
+        met = bool((read.get("conditions") or {}).get(key))
+        color = "#00e676" if met else "#ffb74d"
+        axp4.scatter([x0 + 1.0], [5.0], s=150,
+                     color=color if met else "#232833",
+                     edgecolor=color, linewidth=1.8, alpha=reveal,
+                     clip_on=False, zorder=5)
+        axp4.text(x0 + 2.4, 5.0, name,
+                  color=TEXT if met else MUTED, fontsize=11,
+                  weight="bold", va="center", alpha=reveal)
+    axp4.text(99.6, 5.0, "armed + any 2 \u2192 onset \u226412h",
+              color=MUTED, fontsize=11.5, va="center", ha="right",
+              alpha=reveal)
+
+
 def _draw_trimaxion_strip(fig, d, trace_frac):
     import matplotlib.dates as mdates
     from matplotlib.patches import FancyBboxPatch
     read = d.get("trimaxion")
     reveal = float(np.clip((trace_frac - 0.05) / 0.55, 0.0, 1.0))
-    axtx = fig.add_axes([0.012, 0.038, 0.976, 0.285])
+    axtx = fig.add_axes([0.012, 0.038, 0.976, 0.260])
     axtx.set_xlim(0, 100)
     axtx.set_ylim(0, 10)
     axtx.axis("off")
@@ -2113,7 +2476,8 @@ def _save_panel_feed(fig):
 
 def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary,
                     latest_time, p3_state, station_metrics, prev_panel, video_path,
-                    goes_line=None, mirova_line=None, still_only=False):
+                    goes_line=None, mirova_line=None, still_only=False,
+                    p4_read=None):
     # Render the animated render-v2 panel (RENDER_V2_FRAMES frames) from the
     # bot's own values and assemble video_path with ffmpeg -- libx264,
     # yuv420p, 1920x1080, the same output spec as the current bot. Raises on
@@ -2179,6 +2543,7 @@ def render_v2_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary
             "trimaxion": _trimaxion_read(p3_state),
             "p3_overflow_status": (p3_state or {}).get("overflow_status"),
             "p3_continuous_utc": (p3_state or {}).get("continuous_overflows_utc"),
+            "p4_read": p4_read,
         }
         frames_dir = os.path.join(workdir, "frames")
         os.makedirs(frames_dir, exist_ok=True)
@@ -2339,7 +2704,7 @@ def _recharge_display_state(p3_state, read_number=None):
     return label
 
 
-def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None, mirova_line=None):
+def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spatial_summary, latest_time, station_metrics=None, goes_line=None, mirova_line=None, p4_read=None):
     now_utc = datetime.now(timezone.utc)
     today = now_utc.strftime("%Y-%m-%d")
     prev_panel = load_last_panel()
@@ -2357,7 +2722,7 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
                             station_metrics or {}, prev_panel,
                             "kilauea_alert.mp4",
                             goes_line=goes_line, mirova_line=mirova_line,
-                            still_only=True)
+                            still_only=True, p4_read=p4_read)
         except Exception as e:
             print(f"[*] Panel feed still failed (post unaffected): {e}")
         return f"skipped ({reason})"
@@ -2368,7 +2733,8 @@ def generate_and_upload_video(primary_df, state, v_net, m_net, peak_ratio, spati
         render_v2_video(primary_df, state, v_net, m_net, peak_ratio,
                         spatial_summary, latest_time, p3_state,
                         station_metrics or {}, prev_panel, video_path,
-                        goes_line=goes_line, mirova_line=mirova_line)
+                        goes_line=goes_line, mirova_line=mirova_line,
+                        p4_read=p4_read)
 
         # Gap 1: persist this panel so the next run's ticker can show what
         # changed. Written after a successful render, before upload, so a
