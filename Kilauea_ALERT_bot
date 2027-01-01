@@ -1037,17 +1037,24 @@ RENDER_V2_FRAMES = RENDER_V2_FPS * RENDER_V2_SECONDS  # 480
 
 # Crater-cam endpoints (BUILD-NOTES.md Gap 4). K2cam first, then KWcam,
 # then V1cam. USGS imagery is public domain.
+# Current official still route (verified 2027-01-01 from the USGS
+# summit-webcams page source): /observatories/hvo/cams/{CAM}/images/M.jpg
+# The old /cams/KI/{CAM}/... path 404s on the Actions runner (Dec 28 run:
+# all four cams 404, placeholder rendered). Legacy /cams/{CAM}/... kept
+# as per-camera fallback. Bench machine gets host-wide 403 from
+# volcanoes.usgs.gov either way; proof is the first Actions panel.
 CAM_URLS = [
-    ("K2cam", "https://volcanoes.usgs.gov/cams/KI/K2cam/images/M.jpg"),
-    ("KWcam", "https://volcanoes.usgs.gov/cams/KI/KWcam/images/M.jpg"),
-    ("V1cam", "https://volcanoes.usgs.gov/cams/KI/V1cam/images/M.jpg"),
-    ("F1cam thermal", "https://volcanoes.usgs.gov/cams/KI/F1cam/images/M.jpg"),
+    ("K2cam", "https://volcanoes.usgs.gov/observatories/hvo/cams/K2cam/images/M.jpg"),
+    ("KWcam", "https://volcanoes.usgs.gov/observatories/hvo/cams/KWcam/images/M.jpg"),
+    ("V1cam", "https://volcanoes.usgs.gov/observatories/hvo/cams/V1cam/images/M.jpg"),
+    ("F1cam thermal", "https://volcanoes.usgs.gov/observatories/hvo/cams/F1cam/images/M.jpg"),
 ]
+CAM_LEGACY_URL = "https://volcanoes.usgs.gov/cams/{cam}/images/M.jpg"
 CAM_STALE_MINUTES = 30
 CAM_DARK_MEAN = 12.0  # 0-255 mean brightness; below = night-dark frame
 CAM_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
-    "Referer": "https://www.usgs.gov/volcanoes/kilauea/webcams",
+    "Referer": "https://www.usgs.gov/volcanoes/kilauea/summit-webcams",
 }
 
 # Accent colors by state -- same mapping the current bot uses.
@@ -1525,11 +1532,23 @@ def fetch_crater_cam(workdir):
     order = ([CAM_URLS[-1]] + CAM_URLS[:-1]) if night else CAM_URLS
     dark_fallback = None
     for name, url in order:
-        try:
-            resp = requests.get(url, headers=CAM_HEADERS, timeout=15)
-            if resp.status_code != 200 or not resp.content:
-                print(f"[!] Cam {name}: HTTP {resp.status_code}; trying next.")
+        cam_id = name.split()[0]
+        candidates = [url, CAM_LEGACY_URL.format(cam=cam_id)]
+        resp = None
+        for cand in candidates:
+            try:
+                r = requests.get(cand, headers=CAM_HEADERS, timeout=15)
+            except Exception as e:
+                print(f"[!] Cam {name} fetch failed: {e}; trying next route.")
                 continue
+            if r.status_code == 200 and r.content:
+                resp = r
+                break
+            print(f"[!] Cam {name}: HTTP {r.status_code} at {cand}; "
+                  f"trying next route.")
+        if resp is None:
+            continue
+        try:
             from PIL import Image as PILImage
             img = PILImage.open(io.BytesIO(resp.content)).convert("L")
             if img.width < 100 or img.height < 100:
